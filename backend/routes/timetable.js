@@ -1,9 +1,10 @@
 const express = require("express");
-const authenticate = require("../middleware/auth");
+const { authenticate, requireAdmin } = require("../middleware/auth");
 
 const {
     getTimetable,
     createTimetable,
+    bulkCreateTimetable,
     updateTimetable,
     deleteTimetable,
     clearTimetable,
@@ -27,7 +28,8 @@ router.put("/makeup/:id", authenticate, updateMakeupClass);
 router.post("/makeup/:id/cancel", authenticate, cancelMakeupClass);
 router.delete("/makeup/:id", authenticate, cancelMakeupClass);
 
-// Bulk deletion routes (before :id)
+// Bulk operations (before :id)
+router.post("/bulk", authenticate, requireAdmin, bulkCreateTimetable);
 router.delete("/clear", authenticate, clearTimetable);
 router.delete("/all", authenticate, clearTimetable);
 router.delete("/", authenticate, clearTimetable);

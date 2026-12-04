@@ -3,18 +3,71 @@ const pool = require("../db");
 /**
  * Helper to resolve slot ID and metadata from id or slot_code
  */
-async function resolveTimeSlot(slotInput) {
+async function resolveTimeSlot(slotInput, db = pool) {
     if (!slotInput) return null;
     const str = String(slotInput).trim();
-    const result = await pool.query(
+    const result = await db.query(
         `SELECT id, slot_code, start_time, end_time, label
          FROM time_slots
-         WHERE (id::text = $1 OR slot_code = $1)
+         WHERE (id::text = $1 OR LOWER(slot_code) = LOWER($1))
            AND is_active = TRUE
          LIMIT 1`,
         [str]
     );
     return result.rows.length ? result.rows[0] : null;
+}
+
+/**
+ * Helper to validate and resolve a valid section_id belonging to class_id
+ */
+async function resolveSectionId(db, classId, requestedSectionId) {
+    if (!classId) return null;
+    if (requestedSectionId && /^\d+$/.test(String(requestedSectionId))) {
+        const matchRes = await db.query(
+            `SELECT id FROM sections WHERE id = $1 AND class_id = $2 LIMIT 1`,
+            [Number(requestedSectionId), Number(classId)]
+        );
+        if (matchRes.rows.length) {
+            return matchRes.rows[0].id;
+        }
+    }
+    const fallbackRes = await db.query(
+        `SELECT id FROM sections WHERE class_id = $1 AND is_active = TRUE ORDER BY id LIMIT 1`,
+        [Number(classId)]
+    );
+    if (fallbackRes.rows.length) {
+        return fallbackRes.rows[0].id;
+    }
+    const anyRes = await db.query(
+        `SELECT id FROM sections WHERE class_id = $1 ORDER BY id LIMIT 1`,
+        [Number(classId)]
+    );
+    if (anyRes.rows.length) {
+        return anyRes.rows[0].id;
+    }
+    // Auto-create default Section A if class exists without any section row
+    const classCheck = await db.query(`SELECT id, student_count FROM classes WHERE id = $1 LIMIT 1`, [Number(classId)]);
+    if (!classCheck.rows.length) return null;
+    const created = await db.query(
+        `INSERT INTO sections (class_id, name, student_count, is_active)
+         VALUES ($1, 'A', $2, TRUE)
+         ON CONFLICT (class_id, name) DO UPDATE SET is_active = TRUE
+         RETURNING id`,
+        [Number(classId), classCheck.rows[0].student_count || 0]
+    );
+    return created.rows[0]?.id || null;
+}
+
+/**
+ * Helper to resolve a valid academic_year_id
+ */
+async function resolveAcademicYearId(db, requestedYearId) {
+    if (requestedYearId && /^\d+$/.test(String(requestedYearId))) {
+        const check = await db.query(`SELECT id FROM academic_years WHERE id = $1 LIMIT 1`, [Number(requestedYearId)]);
+        if (check.rows.length) return check.rows[0].id;
+    }
+    const current = await db.query(`SELECT id FROM academic_years ORDER BY is_current DESC, id ASC LIMIT 1`);
+    return current.rows[0]?.id || null;
 }
 
 /**
@@ -927,6 +980,8 @@ async function getTimetable(req, res) {
                 t.time_slot_id AS "slotId",
                 ts.slot_code AS "slotCode",
                 ts.label AS "slotLabel",
+                ts.start_time AS "startTime",
+                ts.end_time AS "endTime",
 
                 t.day_of_week AS day,
                 t.timetable_date AS "timetableDate",
@@ -962,7 +1017,8 @@ async function getTimetable(req, res) {
                     WHEN 'Saturday' THEN 6
                     ELSE 7
                 END,
-                ts.start_time
+                ts.start_time,
+                t.id
 
              LIMIT $${limitIndex}
              OFFSET $${offsetIndex}`,
@@ -1020,9 +1076,20 @@ async function createTimetable(req, res) {
             await client.query("BEGIN");
             await client.query("SELECT pg_advisory_xact_lock(hashtext('timetable_lock'))");
 
-            const conflicts = await findConflicts(data, null, client);
+            data.academic_year_id = await resolveAcademicYearId(client, data.academic_year_id);
+            data.section_id = await resolveSectionId(client, data.class_id, data.section_id);
+            if (!data.section_id) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid class_id or section_id: no active section found for the selected class"
+                });
+            }
 
-            if (conflicts.length) {
+            const conflicts = await findConflicts(data, null, client);
+            const canForceOverride = Boolean(data.force_override) && req.user && req.user.role === "ADMIN";
+
+            if (conflicts.length && !canForceOverride) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                     success: false,
@@ -1053,7 +1120,7 @@ async function createTimetable(req, res) {
                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,'scheduled',$10,$11,$12)
                 RETURNING *`,
                 [
-                    data.academic_year_id || 1,
+                    data.academic_year_id,
                     data.class_id,
                     data.section_id,
                     data.subject_id,
@@ -1155,9 +1222,19 @@ async function updateTimetable(req, res) {
             await client.query("BEGIN");
             await client.query("SELECT pg_advisory_xact_lock(hashtext('timetable_lock'))");
 
-            const conflicts = await findConflicts(data, id, client);
+            data.section_id = await resolveSectionId(client, data.class_id, data.section_id);
+            if (!data.section_id) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid class_id or section_id for this entry"
+                });
+            }
 
-            if (conflicts.length) {
+            const conflicts = await findConflicts(data, id, client);
+            const canForceOverride = Boolean(data.force_override) && req.user && req.user.role === "ADMIN";
+
+            if (conflicts.length && !canForceOverride) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                     success: false,
@@ -1233,7 +1310,199 @@ async function updateTimetable(req, res) {
 }
 
 /**
- * DELETE /api/timetable/:id
+ * POST /api/timetable/bulk
+ * Atomically save a generated timetable batch in a single PostgreSQL transaction.
+ */
+async function bulkCreateTimetable(req, res) {
+    try {
+        const {
+            class_id: bodyClassId,
+            academic_year_id: bodyAcademicYearId,
+            replace_existing: replaceExisting = false,
+            entries
+        } = req.body || {};
+
+        if (!Array.isArray(entries) || entries.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "A non-empty entries array is required"
+            });
+        }
+
+        if (entries.length > 500) {
+            return res.status(400).json({
+                success: false,
+                message: "Batch size exceeds maximum limit of 500 entries"
+            });
+        }
+
+        const VALID_DAYS = new Set(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
+
+        const client = await pool.connect();
+        try {
+            await client.query("BEGIN");
+            await client.query("SELECT pg_advisory_xact_lock(hashtext('timetable_lock'))");
+
+            // Load active time slots once
+            const slotsRes = await client.query(
+                `SELECT id, slot_code, label FROM time_slots WHERE is_active = TRUE`
+            );
+            const slotLookup = new Map();
+            slotsRes.rows.forEach(s => {
+                slotLookup.set(String(s.id), s);
+                if (s.slot_code) slotLookup.set(String(s.slot_code).toLowerCase(), s);
+            });
+
+            const defaultYearId = await resolveAcademicYearId(client, bodyAcademicYearId);
+            const targetClassId = bodyClassId ? Number(bodyClassId) : null;
+
+            // Optionally replace existing timetable for the target class inside the same transaction
+            let removedCount = 0;
+            if (replaceExisting && targetClassId && Number.isInteger(targetClassId)) {
+                const delRes = await client.query(
+                    `DELETE FROM timetable WHERE class_id = $1 RETURNING id`,
+                    [targetClassId]
+                );
+                removedCount = delRes.rows.length;
+            }
+
+            // Build deduplication set from remaining non-cancelled entries
+            const existingRes = await client.query(
+                `SELECT class_id, section_id, subject_id, teacher_id, room_id, time_slot_id, day_of_week
+                 FROM timetable
+                 WHERE status <> 'cancelled'`
+            );
+            const exactEntryKeys = new Set();
+            existingRes.rows.forEach(r => {
+                exactEntryKeys.add(`${r.class_id}:${r.section_id}:${r.subject_id}:${r.teacher_id}:${r.room_id}:${r.time_slot_id}:${r.day_of_week}`);
+            });
+
+            // Cache section lookups per class
+            const resolvedSectionCache = new Map();
+            const insertedRows = [];
+            let skippedDuplicates = 0;
+
+            for (let i = 0; i < entries.length; i++) {
+                const raw = entries[i] || {};
+                const classId = Number(raw.class_id ?? raw.classId ?? targetClassId);
+                const subjectId = Number(raw.subject_id ?? raw.subjectId);
+                const teacherId = Number(raw.teacher_id ?? raw.teacherId);
+                const roomId = Number(raw.room_id ?? raw.roomId);
+                const dayOfWeek = String(raw.day_of_week ?? raw.day ?? "").trim();
+                const rawSlot = raw.time_slot_id ?? raw.slotId ?? raw.slot_code;
+                const slot = rawSlot != null ? slotLookup.get(String(rawSlot).trim().toLowerCase()) || slotLookup.get(String(rawSlot).trim()) : null;
+
+                if (!Number.isInteger(classId) || classId <= 0 ||
+                    !Number.isInteger(subjectId) || subjectId <= 0 ||
+                    !Number.isInteger(teacherId) || teacherId <= 0 ||
+                    !Number.isInteger(roomId) || roomId <= 0 ||
+                    !VALID_DAYS.has(dayOfWeek) ||
+                    !slot) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({
+                        success: false,
+                        message: `Invalid timetable entry at index ${i}: missing or invalid class, subject, teacher, room, day, or time slot.`
+                    });
+                }
+
+                const requestedSecId = raw.section_id ?? raw.sectionId;
+                const secCacheKey = `${classId}:${requestedSecId || ""}`;
+                let sectionId = resolvedSectionCache.get(secCacheKey);
+                if (!sectionId) {
+                    sectionId = await resolveSectionId(client, classId, requestedSecId);
+                    if (!sectionId) {
+                        await client.query("ROLLBACK");
+                        return res.status(400).json({
+                            success: false,
+                            message: `No valid section found for class ID ${classId}.`
+                        });
+                    }
+                    resolvedSectionCache.set(secCacheKey, sectionId);
+                }
+
+                const entryKey = `${classId}:${sectionId}:${subjectId}:${teacherId}:${roomId}:${slot.id}:${dayOfWeek}`;
+                if (exactEntryKeys.has(entryKey)) {
+                    skippedDuplicates++;
+                    continue;
+                }
+                exactEntryKeys.add(entryKey);
+
+                const yearId = raw.academic_year_id
+                    ? await resolveAcademicYearId(client, raw.academic_year_id)
+                    : defaultYearId;
+
+                const insRes = await client.query(
+                    `INSERT INTO timetable
+                    (
+                        academic_year_id,
+                        class_id,
+                        section_id,
+                        subject_id,
+                        teacher_id,
+                        room_id,
+                        time_slot_id,
+                        day_of_week,
+                        timetable_date,
+                        status,
+                        notes,
+                        entry_type,
+                        created_by
+                    )
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'scheduled',$10,$11,$12)
+                    RETURNING *`,
+                    [
+                        yearId,
+                        classId,
+                        sectionId,
+                        subjectId,
+                        teacherId,
+                        roomId,
+                        slot.id,
+                        dayOfWeek,
+                        raw.timetable_date || null,
+                        raw.notes || null,
+                        raw.entry_type || "regular",
+                        req.user?.id || null
+                    ]
+                );
+                insertedRows.push(insRes.rows[0]);
+            }
+
+            await client.query(
+                `INSERT INTO audit_logs (user_id, action, entity, entity_id, description)
+                 VALUES ($1, 'generate', 'Timetable Batch', $2, $3)`,
+                [
+                    req.user?.id || null,
+                    targetClassId ? String(targetClassId) : "batch",
+                    `Saved ${insertedRows.length} timetable entries${replaceExisting ? ` (replaced ${removedCount} prior entries)` : ""}${skippedDuplicates ? `, skipped ${skippedDuplicates} duplicates` : ""}`
+                ]
+            );
+
+            await client.query("COMMIT");
+
+            res.status(201).json({
+                success: true,
+                message: `Saved ${insertedRows.length} timetable period(s) to PostgreSQL`,
+                saved: insertedRows.length,
+                replaced: removedCount,
+                skippedDuplicates,
+                data: insertedRows
+            });
+        } catch (innerErr) {
+            await client.query("ROLLBACK");
+            throw innerErr;
+        } finally {
+            client.release();
+        }
+    } catch (error) {
+        console.error("Bulk create timetable error:", error);
+        res.status(500).json({
+            success: false,
+            message: "Unable to save generated timetable: " + error.message
+        });
+    }
+}
+
 /**
  * DELETE /api/timetable/clear or /api/timetable/all or /api/timetable
  * Bulk delete timetable entries (either for a specific class or entire timetable)
@@ -1241,7 +1510,14 @@ async function updateTimetable(req, res) {
 async function clearTimetable(req, res) {
     try {
         const classId = req.query.class_id || req.body?.class_id || req.body?.classId;
-        const all = req.query.all === "true" || req.body?.all === true || !classId;
+        const all = req.query.all === "true" || req.body?.all === true;
+
+        if (!all && !classId) {
+            return res.status(400).json({
+                success: false,
+                message: "Specify class_id or all=true to clear timetable entries."
+            });
+        }
 
         if (req.user && req.user.role === "TEACHER") {
             return res.status(403).json({
@@ -1881,6 +2157,7 @@ async function cancelMakeupClass(req, res) {
 module.exports = {
     getTimetable,
     createTimetable,
+    bulkCreateTimetable,
     updateTimetable,
     deleteTimetable,
     clearTimetable,

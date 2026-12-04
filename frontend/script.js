@@ -174,10 +174,16 @@ function normalizeTeacher(x) {
 }
 
 function normalizeClass(x) {
+  const sections = Array.isArray(x.sections) ? x.sections : [];
+  const defaultSection = sections[0] || null;
   return {
     id: String(x.id ?? x.class_id ?? x.classId),
     name: x.name ?? x.class_name ?? x.className ?? "Unnamed Class",
-    section: x.section ?? x.section_name ?? x.sectionName ?? "A",
+    section: x.section ?? x.section_name ?? x.sectionName ?? defaultSection?.name ?? "A",
+    sectionId: x.section_id != null
+      ? String(x.section_id)
+      : (x.sectionId != null ? String(x.sectionId) : (defaultSection?.id != null ? String(defaultSection.id) : null)),
+    sections,
     students: Number(x.students ?? x.student_count ?? x.studentCount ?? 0),
     programId: x.program_id ?? x.programId ?? null,
     departmentId: x.department_id ?? x.departmentId ?? null,
@@ -245,6 +251,9 @@ function normalizeTimetable(x) {
     roomNumber: x.room_number ?? x.roomNumber ?? "",
     timeSlotId: x.time_slot_id ?? x.timeSlotId ?? null,
     slotId: normalizeSlotId(x.slot_code ?? x.slotCode ?? x.slot_id ?? x.slotId ?? x.time_slot ?? x.timeSlot),
+    slotLabel: x.slot_label ?? x.slotLabel ?? "",
+    startTime: x.start_time ?? x.startTime ?? null,
+    endTime: x.end_time ?? x.endTime ?? null,
     day: x.day_of_week ?? x.day ?? x.dayOfWeek ?? "",
     timetableDate: x.timetable_date ?? x.timetableDate ?? null,
     overridden: Boolean(x.overridden ?? false),
@@ -258,14 +267,22 @@ function normalizeTimetable(x) {
   };
 }
 
+let timetableInFlightPromise = null;
+let timetableSyncVersion = 0;
+let timetableMutationEpoch = 0;
+let lastTimetableSyncAt = 0;
+let hasInitialTimetableSync = false;
+
 async function loadBackendData() {
   showLoadingOverlay(true);
+  const requestEpoch = timetableMutationEpoch;
+  const reqVer = ++timetableSyncVersion;
   try {
     const [teachersRes, classesRes, subjectsRes, roomsRes, timetableRes] = await Promise.all([
-      apiRequest("/teachers?page=1&limit=1000"),
-      apiRequest("/classes?page=1&limit=1000"),
+      apiRequest("/teachers?page=1&limit=5000"),
+      apiRequest("/classes?page=1&limit=5000"),
       apiRequest("/subjects"),
-      apiRequest("/rooms?page=1&limit=1000"),
+      apiRequest("/rooms?page=1&limit=5000"),
       apiRequest("/timetable?page=1&limit=10000")
     ]);
 
@@ -279,7 +296,11 @@ async function loadBackendData() {
     setClasses(classes);
     setSubjects(subjects);
     setRooms(rooms);
-    setTimetable(timetable);
+    if (requestEpoch === timetableMutationEpoch && reqVer === timetableSyncVersion) {
+      setTimetable(timetable);
+      lastTimetableSyncAt = Date.now();
+      hasInitialTimetableSync = true;
+    }
 
     Store.set(LS_KEYS.seeded, true);
 
@@ -305,17 +326,27 @@ async function loadBackendData() {
 }
 
 /* ============================ STORAGE MODULE ============================ */
+const MemoryStore = {};
 const Store = {
   get(key, fallback) {
+    if (Object.prototype.hasOwnProperty.call(MemoryStore, key)) {
+      return MemoryStore[key];
+    }
     try {
       const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : fallback;
+      if (raw != null) {
+        const parsed = JSON.parse(raw);
+        MemoryStore[key] = parsed;
+        return parsed;
+      }
+      return fallback;
     } catch (e) {
       console.error("Storage read failed for", key, e);
       return fallback;
     }
   },
   set(key, value) {
+    MemoryStore[key] = value;
     try {
       localStorage.setItem(key, JSON.stringify(value));
       return true;
@@ -323,6 +354,12 @@ const Store = {
       console.error("Storage write failed for", key, e);
       return false;
     }
+  },
+  remove(key) {
+    delete MemoryStore[key];
+    try {
+      localStorage.removeItem(key);
+    } catch (_) {}
   }
 };
 
@@ -356,12 +393,28 @@ function uid(prefix) {
 }
 
 /* ============================ LOOKUP & THEME HELPERS ============================ */
-function teacherName(id) { const t = getTeachers().find(x => x.id === id); return t ? t.name : "Unassigned"; }
-function subjectName(id) { const s = getSubjects().find(x => x.id === id); return s ? s.name : "Unknown subject"; }
-function subjectCode(id) { const s = getSubjects().find(x => x.id === id); return s ? (s.code || s.name) : "Course"; }
-function roomName(id) { const r = getRooms().find(x => x.id === id); return r ? r.number : "Unknown room"; }
-function className(id) { const c = getClasses().find(x => x.id === id); return c ? (c.name + " - " + c.section) : "Unknown class"; }
-function slotLabel(id) { const s = SLOTS.find(x => x.id === id); return s ? s.label : id; }
+function teacherName(id) { const t = getTeachers().find(x => String(x.id) === String(id)); return t ? t.name : "Unassigned"; }
+function subjectName(id) { const s = getSubjects().find(x => String(x.id) === String(id)); return s ? s.name : "Unknown subject"; }
+function subjectCode(id) { const s = getSubjects().find(x => String(x.id) === String(id)); return s ? (s.code || s.name) : "Course"; }
+function roomName(id) { const r = getRooms().find(x => String(x.id) === String(id)); return r ? r.number : "Unknown room"; }
+function className(id) { const c = getClasses().find(x => String(x.id) === String(id)); return c ? (c.name + " - " + c.section) : "Unknown class"; }
+function slotLabel(id) { const norm = normalizeSlotId(id); const s = SLOTS.find(x => x.id === norm || x.id === String(id)); return s ? s.label : id; }
+function entrySubjectName(e) { return e?.subjectName || subjectName(e?.subjectId); }
+function entrySubjectCode(e) { return e?.subjectCode || subjectCode(e?.subjectId); }
+function entryTeacherName(e) { return e?.makeupTeacherName || e?.teacherName || teacherName(e?.teacherId); }
+function entryRoomName(e) { return e?.roomNumber || roomName(e?.roomId); }
+function entryClassName(e) {
+  if (e?.className) {
+    return e.section ? `${e.className} - ${e.section}` : e.className;
+  }
+  return className(e?.classId);
+}
+function entryTimeRange(e) {
+  if (e?.startTime && e?.endTime) {
+    return `${String(e.startTime).slice(0, 5)} - ${String(e.endTime).slice(0, 5)}`;
+  }
+  return e?.slotLabel || slotLabel(e?.slotId);
+}
 function escapeHtml(str) {
   return String(str == null ? "" : str).replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
@@ -756,10 +809,17 @@ async function doLogin(session, remember) {
 
 function doLogout(showToast = true) {
   clearApiSession();
-  localStorage.removeItem(LS_KEYS.auth);
+  Object.keys(MemoryStore).forEach(k => delete MemoryStore[k]);
+  [LS_KEYS.auth, LS_KEYS.profile, LS_KEYS.timetable, LS_KEYS.teachers, LS_KEYS.subjects, LS_KEYS.rooms, LS_KEYS.classes, LS_KEYS.seeded].forEach(k => {
+    Store.remove(k);
+  });
   sessionStorage.removeItem(LS_KEYS.auth);
-  localStorage.removeItem(LS_KEYS.profile);
   sessionStorage.removeItem(LS_KEYS.profile);
+  hasInitialTimetableSync = false;
+  lastTimetableSyncAt = 0;
+  timetableInFlightPromise = null;
+  timetableMutationEpoch++;
+  activeCurrentUser = null;
 
   document.querySelectorAll("dialog").forEach(d => {
     try { if (d.open) d.close(); } catch (_) {}
@@ -1001,12 +1061,20 @@ function showApp() {
 }
 
 /* ============================ NAVIGATION / ROUTER ============================ */
+const TIMETABLE_SYNC_SECTIONS = new Set(["dashboard", "timetable", "calendar", "analytics", "sections", "classrooms", "generate"]);
+
 function navigateTo(section) {
   document.querySelectorAll(".page").forEach(p => p.classList.add("hidden"));
   const target = document.getElementById("section-" + section);
   if (target) target.classList.remove("hidden");
   document.querySelectorAll(".nav-link").forEach(l => l.classList.toggle("active", l.dataset.section === section));
   closeSidebarMobile();
+
+  try {
+    if (window.history && window.history.replaceState && section) {
+      window.history.replaceState(null, "", "#" + section);
+    }
+  } catch (_) {}
 
   const renderers = {
     dashboard: renderDashboard,
@@ -1034,6 +1102,12 @@ function navigateTo(section) {
     settings: () => { }
   };
   if (renderers[section]) renderers[section]();
+
+  if (TIMETABLE_SYNC_SECTIONS.has(section) && isLoggedIn()) {
+    if (!hasInitialTimetableSync || (Date.now() - lastTimetableSyncAt > 2000)) {
+      reloadTimetableData(false).catch(() => {});
+    }
+  }
 }
 
 let navigationInitialized = false;
@@ -1046,6 +1120,10 @@ function initNavigation() {
       e.preventDefault();
       const section = link.dataset.section;
       if (section) {
+        if (section === "timetable") {
+          const fType = document.getElementById("filter-type");
+          if (fType) fType.value = "";
+        }
         navigateTo(section);
         if (window.innerWidth <= 768) {
           closeSidebarMobile();
@@ -1234,10 +1312,27 @@ let dashViewMode = "week";
 let dashSelectedDay = "Tuesday"; // Defaults to Tuesday (23 Sep) matching reference UI
 
 function renderDashboard() {
-  const teachers = getTeachers(), subjects = getSubjects(), rooms = getRooms(), classes = getClasses(), tt = getTimetable();
+  const teachers = getTeachers(), subjects = getSubjects(), rooms = getRooms(), classes = getClasses();
+  const tt = getTimetable().filter(e => e.status !== "cancelled");
   const conflicts = getAllConflicts();
   const isWeekday = new Date().getDay() >= 1 && new Date().getDay() <= 6;
   const todayLabel = isWeekday ? DAYS[new Date().getDay() - 1] : "Tuesday";
+
+  // Ensure segmented control stays consistent when returning from Calendar ("month")
+  if (dashViewMode === "month") {
+    dashViewMode = "week";
+  }
+  const viewModeBtns = document.querySelectorAll("#dash-view-mode .seg-btn");
+  viewModeBtns.forEach(b => b.classList.toggle("active", b.dataset.view === dashViewMode));
+  const gridTable = document.getElementById("dash-timetable-grid");
+  const listEl = document.getElementById("dash-timetable-list");
+  if (dashViewMode === "list") {
+    if (gridTable) gridTable.classList.add("hidden");
+    if (listEl) listEl.classList.remove("hidden");
+  } else {
+    if (listEl) listEl.classList.add("hidden");
+    if (gridTable) gridTable.classList.remove("hidden");
+  }
 
   // Dynamic Greeting
   const hour = new Date().getHours();
@@ -1277,8 +1372,12 @@ function renderDashboard() {
       </div>`).join("");
   }
 
-  // 2. Render Main Timetable Preview Grid
-  renderDashboardTimetableGrid();
+  // 2. Render Main Timetable Preview Grid / List
+  if (dashViewMode === "list") {
+    renderDashboardListAgenda();
+  } else {
+    renderDashboardTimetableGrid();
+  }
 
   // 3. Render Right-Hand Widgets (Today, Mini Calendar, Subjects)
   renderDashboardTodayWidget();
@@ -1343,7 +1442,7 @@ function renderDashboardTimetableGrid() {
   }
 
   const selectedClass = classFilterEl?.value || "";
-  const tt = getTimetable();
+  const tt = getTimetable().filter(e => e.status !== "cancelled");
   const filteredTt = selectedClass ? tt.filter(e => String(e.classId) === String(selectedClass)) : tt;
 
   const { monday } = getWeekRange(dashboardWeekOffset);
@@ -1392,11 +1491,11 @@ function renderDashboardTimetableGrid() {
       tbody += `<td class="${d.isToday ? "today-column-cell" : ""}">`;
       if (entries.length) {
         entries.forEach(e => {
-          const sName = subjectName(e.subjectId);
-          const sCode = subjectCode(e.subjectId);
-          const rNum = roomName(e.roomId);
-          const cName = className(e.classId);
-          const tName = teacherName(e.teacherId);
+          const sName = entrySubjectName(e);
+          const sCode = entrySubjectCode(e);
+          const rNum = entryRoomName(e);
+          const cName = entryClassName(e);
+          const tName = entryTeacherName(e);
           const themeClass = getSubjectThemeClass(sCode || sName);
           const hasClash = findConflicts(e, e.id).length > 0;
           const isMakeup = Boolean(e.isMakeup || e.entryType === "makeup");
@@ -1432,7 +1531,7 @@ function renderDashboardTodayWidget() {
   const container = document.getElementById("dash-today-list");
   if (!container) return;
 
-  const tt = getTimetable();
+  const tt = getTimetable().filter(e => e.status !== "cancelled");
   const dayKey = dashSelectedDay || "Tuesday";
   const dateSub = document.getElementById("dash-today-widget-date");
   if (dateSub) {
@@ -1472,7 +1571,7 @@ function renderDashboardListAgenda() {
   if (!listEl) return;
 
   const classFilter = document.getElementById("dash-filter-class")?.value || "";
-  const tt = getTimetable();
+  const tt = getTimetable().filter(e => e.status !== "cancelled");
   const filteredTt = classFilter ? tt.filter(e => String(e.classId) === String(classFilter)) : tt;
 
   const dayOrder = { Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
@@ -1963,10 +2062,25 @@ function renderFilterSelects() {
   const teacherSel = document.getElementById("filter-teacher");
   const roomSel = document.getElementById("filter-room");
   const daySel = document.getElementById("filter-day");
-  if (classSel) classSel.innerHTML = `<option value="">All classes</option>` + optionsFromList(getClasses(), "id", c => `${c.name} - ${c.section}`);
-  if (teacherSel) teacherSel.innerHTML = `<option value="">All teachers</option>` + optionsFromList(getTeachers(), "id", t => t.name);
-  if (roomSel) roomSel.innerHTML = `<option value="">All rooms</option>` + optionsFromList(getRooms(), "id", r => r.number);
-  if (daySel) daySel.innerHTML = `<option value="">All days</option>` + DAYS.map(d => `<option value="${d}">${d}</option>`).join("");
+  const dashClassSel = document.getElementById("dash-filter-class");
+  const calClassSel = document.getElementById("cal-filter-class");
+
+  const setOptionsPreserving = (sel, html) => {
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = html;
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+      sel.value = prev;
+    }
+  };
+
+  const classOptions = optionsFromList(getClasses(), "id", c => `${c.name} - ${c.section}`);
+  setOptionsPreserving(classSel, `<option value="">All classes</option>` + classOptions);
+  setOptionsPreserving(dashClassSel, `<option value="">All Classes</option>` + classOptions);
+  setOptionsPreserving(calClassSel, `<option value="">All Classes</option>` + classOptions);
+  setOptionsPreserving(teacherSel, `<option value="">All teachers</option>` + optionsFromList(getTeachers(), "id", t => t.name));
+  setOptionsPreserving(roomSel, `<option value="">All rooms</option>` + optionsFromList(getRooms(), "id", r => r.number));
+  setOptionsPreserving(daySel, `<option value="">All days</option>` + DAYS.map(d => `<option value="${d}">${d}</option>`).join(""));
 }
 
 function getTimetableFilters() {
@@ -1982,9 +2096,9 @@ function getTimetableFilters() {
 }
 
 function entryMatchesFilters(e, f) {
-  if (f.classId && e.classId !== f.classId) return false;
-  if (f.teacherId && e.teacherId !== f.teacherId && e.makeupTeacherId !== f.teacherId) return false;
-  if (f.roomId && e.roomId !== f.roomId) return false;
+  if (f.classId && String(e.classId) !== String(f.classId)) return false;
+  if (f.teacherId && String(e.teacherId) !== String(f.teacherId) && String(e.makeupTeacherId) !== String(f.teacherId)) return false;
+  if (f.roomId && String(e.roomId) !== String(f.roomId)) return false;
   if (f.day && e.day !== f.day) return false;
   if (f.entryType) {
     const isMakeup = Boolean(e.entryType === "makeup" || e.isMakeup);
@@ -1993,14 +2107,14 @@ function entryMatchesFilters(e, f) {
   }
   if (f.q) {
     const haystack = [
-      subjectName(e.subjectId),
-      teacherName(e.teacherId),
-      e.makeupTeacherName || "",
-      roomName(e.roomId),
-      className(e.classId),
+      entrySubjectName(e),
+      entrySubjectCode(e),
+      entryTeacherName(e),
+      entryRoomName(e),
+      entryClassName(e),
       e.day,
       e.makeupReason || "",
-      slotLabel(e.slotId)
+      entryTimeRange(e)
     ].join(" ").toLowerCase();
     if (!haystack.includes(f.q)) return false;
   }
@@ -2016,6 +2130,7 @@ function drawTimetableGrid() {
   const filters = getTimetableFilters();
   const tt = getTimetable().filter(e => e.status !== "cancelled" && entryMatchesFilters(e, filters));
   const table = document.getElementById("timetable-grid");
+  if (!table) return;
   const todayIdx = new Date().getDay();
   const todayName = todayIdx >= 1 && todayIdx <= 6 ? DAYS[todayIdx - 1] : null;
 
@@ -2024,13 +2139,13 @@ function drawTimetableGrid() {
   SLOTS.forEach(slot => {
     body += `<tr><td class="slot-col">${slot.label}</td>`;
     DAYS.forEach(day => {
-      const entries = tt.filter(e => e.day === day && e.slotId === slot.id);
+      const entries = tt.filter(e => e.day === day && (e.slotId === slot.id || normalizeSlotId(e.slotId) === slot.id));
       body += `<td data-day="${day}" data-slot="${slot.id}"${day === todayName ? ' class="today-col"' : ""}><div class="tt-cell">`;
       if (entries.length) {
         entries.forEach(e => {
           const hasConflict = findConflicts(e, e.id).length > 0;
-          const sName = subjectName(e.subjectId);
-          const sCode = subjectCode(e.subjectId);
+          const sName = entrySubjectName(e);
+          const sCode = entrySubjectCode(e);
           const themeClass = getSubjectThemeClass(sCode || sName);
           const isMakeup = Boolean(e.entryType === "makeup" || e.isMakeup);
 
@@ -2040,8 +2155,8 @@ function drawTimetableGrid() {
           body += `<div class="tt-entry ${themeClass}${isMakeup ? " tt-card-makeup" : ""}${hasConflict ? " conflicted" : ""}" draggable="true" data-drag-id="${e.id}">
             ${isMakeup ? `<div class="makeup-ribbon">⏰ Makeup Class</div>` : ""}
             <strong>${escapeHtml(sName)}</strong>
-            <span>${escapeHtml(className(e.classId))}</span>
-            <span>${escapeHtml(e.makeupTeacherName || teacherName(e.teacherId))} • ${escapeHtml(roomName(e.roomId))}${rCap ? ` (Cap: ${rCap})` : ""}</span>
+            <span>${escapeHtml(entryClassName(e))}</span>
+            <span>${escapeHtml(entryTeacherName(e))} • ${escapeHtml(entryRoomName(e))}${rCap ? ` (Cap: ${rCap})` : ""}</span>
             ${isMakeup && e.makeupReason ? `<small style="display:block; font-size:0.7rem; color:#fde68a; margin-top:2px;">📌 ${escapeHtml(e.makeupReason)}</small>` : ""}
             ${isMakeup && e.timetableDate ? `<small style="display:block; font-size:0.68rem; color:#cbd5e1;">📅 Date: ${escapeHtml(String(e.timetableDate).slice(0, 10))}</small>` : ""}
             ${hasConflict ? `<span class="badge badge-danger small">⚠ Conflict</span>` : ""}
@@ -2064,7 +2179,8 @@ function drawTimetableGrid() {
   body += "</tbody>";
   table.innerHTML = head + body;
 
-  document.getElementById("timetable-empty").classList.toggle("hidden", tt.length > 0);
+  const emptyEl = document.getElementById("timetable-empty");
+  if (emptyEl) emptyEl.classList.toggle("hidden", tt.length > 0);
 
   table.querySelectorAll("[data-edit]").forEach(btn => btn.addEventListener("click", () => openTimetableForm(btn.dataset.edit)));
 
@@ -2119,16 +2235,40 @@ function wireTimetableDragAndDrop(table) {
       if (entry.day === newDay && entry.slotId === newSlot) return; // dropped back in place
       const updated = { ...entry, day: newDay, slotId: newSlot };
       const conflicts = findConflicts(updated, entry.id);
-      const commitMove = (overridden) => {
-        const tt = getTimetable();
-        const idx = tt.findIndex(x => x.id === entry.id);
-        tt[idx] = { ...tt[idx], day: newDay, slotId: newSlot, overridden: overridden || false };
-        setTimetable(tt);
-        drawTimetableGrid();
-        addNotification(`${subjectName(entry.subjectId)} for ${className(entry.classId)} moved to ${newDay} ${slotLabel(newSlot)}.`, overridden ? "warning" : "success");
-        logAudit(overridden ? "override" : "update", "Timetable Entry",
-          `Dragged ${subjectName(entry.subjectId)} (${className(entry.classId)}) from ${entry.day} ${slotLabel(entry.slotId)} to ${newDay} ${slotLabel(newSlot)}${overridden ? " despite a conflict" : ""}.`);
-        toast(overridden ? "Moved with an overridden conflict." : "Class rescheduled.", overridden ? "warning" : "success");
+      const commitMove = async (overridden) => {
+        try {
+          showLoadingOverlay(true);
+          if (/^\d+$/.test(String(entry.id))) {
+            await apiRequest(`/timetable/${entry.id}`, {
+              method: "PUT",
+              body: JSON.stringify({
+                day_of_week: newDay,
+                time_slot_id: newSlot,
+                force_override: Boolean(overridden)
+              })
+            });
+          }
+          timetableMutationEpoch++;
+          await reloadTimetableData(true);
+          addNotification(`${entrySubjectName(entry)} for ${entryClassName(entry)} moved to ${newDay} ${slotLabel(newSlot)}.`, overridden ? "warning" : "success");
+          logAudit(overridden ? "override" : "update", "Timetable Entry",
+            `Dragged ${entrySubjectName(entry)} (${entryClassName(entry)}) from ${entry.day} ${slotLabel(entry.slotId)} to ${newDay} ${slotLabel(newSlot)}${overridden ? " despite a conflict" : ""}.`);
+          toast(overridden ? "Moved with an overridden conflict." : "Class rescheduled and saved.", overridden ? "warning" : "success");
+        } catch (err) {
+          console.error("Reschedule error:", err);
+          if (err.payload && (err.payload.conflicts || err.payload.warnings)) {
+            openConflictModal(
+              err.payload.conflicts || [],
+              () => commitMove(true),
+              err.payload.warnings || [],
+              () => commitMove(true)
+            );
+          } else {
+            toast(`Unable to reschedule: ${err.message}`, "error", 6000);
+          }
+        } finally {
+          showLoadingOverlay(false);
+        }
       };
       if (conflicts.length) {
         openConflictModal(conflicts, () => commitMove(true));
@@ -2475,7 +2615,7 @@ async function saveTimetableEntry(data, editId, forceOverride = false) {
     const payloadBody = {
       academic_year_id: data.academicYearId || 1,
       class_id: !isNaN(Number(data.classId)) ? Number(data.classId) : 1,
-      section_id: !isNaN(Number(data.sectionId)) ? Number(data.sectionId) : 1,
+      section_id: data.sectionId && !isNaN(Number(data.sectionId)) ? Number(data.sectionId) : null,
       subject_id: !isNaN(Number(data.subjectId)) ? Number(data.subjectId) : 1,
       teacher_id: !isNaN(Number(data.teacherId)) ? Number(data.teacherId) : 1,
       room_id: !isNaN(Number(data.roomId)) ? Number(data.roomId) : 1,
@@ -2486,75 +2626,34 @@ async function saveTimetableEntry(data, editId, forceOverride = false) {
     };
 
     let result = null;
-    let backendSaved = false;
-
-    // Only attempt numeric ID update in PostgreSQL
     if (editId && /^\d+$/.test(String(editId))) {
-      try {
-        result = await apiRequest(`/timetable/${editId}`, {
-          method: "PUT",
-          body: JSON.stringify(payloadBody)
-        });
-        backendSaved = true;
-      } catch (err) {
-        if (err.payload && (err.payload.conflicts || err.payload.warnings)) throw err;
-        console.warn("Backend PUT failed, updating local timetable store:", err);
-      }
+      result = await apiRequest(`/timetable/${editId}`, {
+        method: "PUT",
+        body: JSON.stringify(payloadBody)
+      });
     } else {
-      try {
-        result = await apiRequest("/timetable", {
-          method: "POST",
-          body: JSON.stringify(payloadBody)
-        });
-        backendSaved = true;
-      } catch (err) {
-        if (err.payload && (err.payload.conflicts || err.payload.warnings)) throw err;
-        console.warn("Backend POST failed, updating local timetable store:", err);
-      }
+      result = await apiRequest("/timetable", {
+        method: "POST",
+        body: JSON.stringify(payloadBody)
+      });
     }
 
-    // Local state update guarantee
-    const currentTt = getTimetable();
-    const entryData = {
-      id: backendSaved && result?.data?.id ? String(result.data.id) : (editId || uid("tt")),
-      classId: String(data.classId),
-      sectionId: String(data.sectionId),
-      subjectId: String(data.subjectId),
-      teacherId: String(data.teacherId),
-      roomId: String(data.roomId),
-      day: data.day,
-      slotId: normalizeSlotId(data.slotId),
-      notes: data.notes || "",
-      overridden: Boolean(forceOverride)
-    };
-
-    if (editId) {
-      const idx = currentTt.findIndex(e => String(e.id) === String(editId));
-      if (idx >= 0) {
-        currentTt[idx] = { ...currentTt[idx], ...entryData };
-      } else {
-        currentTt.push(entryData);
-      }
-    } else {
-      currentTt.push(entryData);
+    if (!result || result.success === false) {
+      throw new Error(result?.message || "Database save failed");
     }
-    setTimetable(currentTt);
 
+    timetableMutationEpoch++;
     closeFormModal();
 
-    if (result && result.warnings && result.warnings.length > 0) {
+    await reloadTimetableData(true);
+
+    if (result.warnings && result.warnings.length > 0) {
       toast(`Saved with ${result.warnings.length} warning(s): ` + result.warnings.map(w => w.message || w).join("; "), "warning", 6000);
     } else {
       toast(editId ? "Timetable entry updated successfully." : "Timetable entry created successfully.", "success");
     }
 
     logAudit(editId ? "update" : "create", "Timetable", `${editId ? "Updated" : "Created"} session for ${subjectName(data.subjectId)} on ${data.day} ${slotLabel(data.slotId)}.`);
-
-    refreshAllTimetableViews();
-
-    if (backendSaved) {
-      reloadTimetableData().catch(() => {});
-    }
   } catch (error) {
     console.error("Save timetable error:", error);
     if (error.payload && (error.payload.conflicts || error.payload.warnings)) {
@@ -2565,7 +2664,7 @@ async function saveTimetableEntry(data, editId, forceOverride = false) {
         () => saveTimetableEntry(data, editId, true)
       );
     } else {
-      toast(`Unable to save: ${error.message}`, "error", 6000);
+      toast(`Unable to save to database: ${error.message}`, "error", 6000);
     }
   } finally {
     showLoadingOverlay(false);
@@ -2578,6 +2677,7 @@ function refreshAllTimetableViews() {
   renderCalendarPage();
   renderAnalyticsPage();
   renderRoomsPage();
+  updateGeneratorExistingWarning();
 }
 
 async function deleteSingleTimetableEntry(id) {
@@ -2588,16 +2688,16 @@ async function deleteSingleTimetableEntry(id) {
       if (/^\d+$/.test(String(id))) {
         await apiRequest(`/timetable/${id}`, { method: "DELETE" });
       }
+      timetableMutationEpoch++;
+      await reloadTimetableData(true);
+      logAudit("delete", "Timetable", `Deleted timetable entry #${id}`);
       toast("Timetable entry deleted.", "success");
     } catch (err) {
-      console.warn("API delete failed, proceeding with local removal:", err);
-      toast("Timetable entry removed.", "success");
+      console.error("API delete failed:", err);
+      toast(`Unable to delete timetable entry: ${err.message}`, "error", 6000);
+      await reloadTimetableData(true);
     } finally {
-      // Local removal guarantee
-      setTimetable(getTimetable().filter(e => String(e.id) !== String(id)));
-      logAudit("delete", "Timetable", `Deleted timetable entry #${id}`);
       showLoadingOverlay(false);
-      refreshAllTimetableViews();
     }
   });
 }
@@ -2658,47 +2758,67 @@ async function executeDeleteTimetable({ all, classId }) {
   showLoadingOverlay(true);
   try {
     const query = all ? "all=true" : `class_id=${encodeURIComponent(classId)}`;
-    try {
-      await apiRequest(`/timetable/clear?${query}`, { method: "DELETE" });
-    } catch (apiErr) {
-      console.warn("Backend clear failed, applying local wipe:", apiErr);
+    const res = await apiRequest(`/timetable/clear?${query}`, { method: "DELETE" });
+    if (!res || res.success === false) {
+      throw new Error(res?.message || "Failed to delete timetable in database");
     }
 
+    timetableMutationEpoch++;
+    await reloadTimetableData(true);
+
     if (all) {
-      setTimetable([]);
       logAudit("delete", "Timetable", "Cleared entire university academic timetable.");
       toast("Entire timetable deleted successfully.", "success");
     } else {
       const clsName = className(classId);
-      const remaining = getTimetable().filter(e => String(e.classId) !== String(classId));
-      setTimetable(remaining);
       logAudit("delete", "Timetable", `Cleared timetable for ${clsName}.`);
       toast(`Deleted timetable for ${clsName}.`, "success");
     }
-
-    refreshAllTimetableViews();
-    updateGeneratorExistingWarning();
   } catch (err) {
     console.error("Execute delete timetable error:", err);
-    toast("Failed to delete timetable: " + err.message, "error");
+    toast("Failed to delete timetable: " + err.message, "error", 6000);
+    await reloadTimetableData(true);
   } finally {
     showLoadingOverlay(false);
   }
 }
 
-async function reloadTimetableData() {
-  try {
-    const res = await apiRequest("/timetable?page=1&limit=10000");
-    if (res && res.success !== false) {
-      const rows = apiRows(res);
-      const tt = rows.map(normalizeTimetable).filter(e => e.id && e.classId && e.subjectId && e.teacherId && e.roomId);
-      setTimetable(tt);
-    }
-  } catch (e) {
-    console.warn("Reload timetable error:", e);
-  } finally {
-    refreshAllTimetableViews();
+async function reloadTimetableData(force = true) {
+  if (!force && timetableInFlightPromise) {
+    return timetableInFlightPromise;
   }
+
+  const requestEpoch = timetableMutationEpoch;
+  const reqVer = ++timetableSyncVersion;
+
+  const task = (async () => {
+    try {
+      const res = await apiRequest("/timetable?page=1&limit=10000");
+      if (res && res.success !== false) {
+        if (requestEpoch !== timetableMutationEpoch || reqVer !== timetableSyncVersion) {
+          return false;
+        }
+        const rows = apiRows(res);
+        const tt = rows.map(normalizeTimetable).filter(e => e.id && e.classId && e.subjectId && e.teacherId && e.roomId);
+        setTimetable(tt);
+        lastTimetableSyncAt = Date.now();
+        hasInitialTimetableSync = true;
+        refreshAllTimetableViews();
+        return true;
+      }
+      return false;
+    } catch (e) {
+      console.warn("Reload timetable error:", e);
+      return false;
+    } finally {
+      if (timetableInFlightPromise === task) {
+        timetableInFlightPromise = null;
+      }
+    }
+  })();
+
+  timetableInFlightPromise = task;
+  return task;
 }
 
 function initTimetablePage() {
@@ -4440,16 +4560,19 @@ function generateTimetableFor(classId, requests, roomIds, maxPeriodsPerDay) {
   const baseCombos = [];
   DAYS.forEach(day => slotsForDay.forEach(slot => baseCombos.push({ day, slotId: slot.id })));
 
-  const existing = getTimetable();
+  const targetClassObj = getClasses().find(c => String(c.id) === String(classId));
+  const targetSectionId = targetClassObj?.sectionId || (targetClassObj?.sections?.[0]?.id != null ? String(targetClassObj.sections[0].id) : "1");
+
+  const existing = getTimetable().filter(e => e.status !== "cancelled");
   const isTeacherBusy = (day, slotId, teacherId, extra) =>
-    existing.some(e => e.day === day && e.slotId === slotId && e.teacherId === teacherId) ||
-    extra.some(e => e.day === day && e.slotId === slotId && e.teacherId === teacherId);
+    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.teacherId) === String(teacherId)) ||
+    extra.some(e => e.day === day && e.slotId === slotId && String(e.teacherId) === String(teacherId));
   const isRoomBusy = (day, slotId, roomId, extra) =>
-    existing.some(e => e.day === day && e.slotId === slotId && e.roomId === roomId) ||
-    extra.some(e => e.day === day && e.slotId === slotId && e.roomId === roomId);
+    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.roomId) === String(roomId)) ||
+    extra.some(e => e.day === day && e.slotId === slotId && String(e.roomId) === String(roomId));
   const isClassBusy = (day, slotId, extra) =>
-    existing.some(e => e.day === day && e.slotId === slotId && e.classId === classId) ||
-    extra.some(e => e.day === day && e.slotId === slotId && e.classId === classId);
+    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.classId) === String(classId)) ||
+    extra.some(e => e.day === day && e.slotId === slotId && String(e.classId) === String(classId));
 
   function shuffled(arr) {
     const a = arr.slice();
@@ -4500,10 +4623,11 @@ function generateTimetableFor(classId, requests, roomIds, maxPeriodsPerDay) {
           id: uid("tt"),
           day: combo.day,
           slotId: combo.slotId,
-          classId,
-          subjectId: req.subjectId,
-          teacherId: req.teacherId,
-          roomId: freeRoom,
+          classId: String(classId),
+          sectionId: String(targetSectionId),
+          subjectId: String(req.subjectId),
+          teacherId: String(req.teacherId),
+          roomId: String(freeRoom),
           overridden: false
         });
         placed = true;
@@ -4595,49 +4719,65 @@ function renderGeneratorResult(classId, result) {
 
   if (successCount) {
     const saveGenerated = async (replaceExisting) => {
-      const current = getTimetable();
-      let newTt;
-      if (replaceExisting) {
-        newTt = current.filter(e => String(e.classId) !== String(classId)).concat(pendingGeneratedEntries);
-      } else {
-        newTt = current.concat(pendingGeneratedEntries);
-      }
-      setTimetable(newTt);
-      addNotification(`Auto-generated timetable saved for ${className(classId)} (${pendingGeneratedEntries.length} periods).`, "success");
-      logAudit("generate", "Timetable", `Auto-generated and saved ${pendingGeneratedEntries.length} periods for ${className(classId)}.`);
-      toast(`Generated timetable saved for ${className(classId)} (${pendingGeneratedEntries.length} periods).`, "success");
+      const saveBtn = document.getElementById("gen-save-btn");
+      const appendBtn = document.getElementById("gen-append-btn");
+      const discardBtn = document.getElementById("gen-discard-btn");
+      const setButtonsDisabled = (disabled) => {
+        if (saveBtn) saveBtn.disabled = disabled;
+        if (appendBtn) appendBtn.disabled = disabled;
+        if (discardBtn) discardBtn.disabled = disabled;
+      };
 
       const toSave = [...pendingGeneratedEntries];
-      pendingGeneratedEntries = [];
-      box.classList.add("hidden");
+      if (!toSave.length) {
+        toast("No generated timetable entries to save.", "warning");
+        return;
+      }
 
-      refreshAllTimetableViews();
-      updateGeneratorExistingWarning();
-
-      // Sync with backend database if connected
+      setButtonsDisabled(true);
+      showLoadingOverlay(true);
       try {
-        if (replaceExisting) {
-          await apiRequest(`/timetable/clear?class_id=${encodeURIComponent(classId)}`, { method: "DELETE" }).catch(() => {});
-        }
-        for (const e of toSave) {
-          await apiRequest("/timetable", {
-            method: "POST",
-            body: JSON.stringify({
+        const res = await apiRequest("/timetable/bulk", {
+          method: "POST",
+          body: JSON.stringify({
+            class_id: Number(classId),
+            academic_year_id: 1,
+            replace_existing: Boolean(replaceExisting),
+            entries: toSave.map(e => ({
               academic_year_id: 1,
-              class_id: Number(e.classId) || 1,
-              section_id: Number(e.sectionId) || 1,
-              subject_id: Number(e.subjectId) || 1,
-              teacher_id: Number(e.teacherId) || 1,
-              room_id: Number(e.roomId) || 1,
+              class_id: Number(e.classId || classId),
+              section_id: e.sectionId && !isNaN(Number(e.sectionId)) ? Number(e.sectionId) : null,
+              subject_id: Number(e.subjectId),
+              teacher_id: Number(e.teacherId),
+              room_id: Number(e.roomId),
               day_of_week: e.day,
               time_slot_id: e.slotId,
-              notes: e.notes || "",
-              force_override: true
-            })
-          }).catch(() => {});
+              notes: e.notes || ""
+            }))
+          })
+        });
+
+        if (!res || res.success === false) {
+          throw new Error(res?.message || "Failed to save generated timetable to database.");
         }
-        reloadTimetableData().catch(() => {});
-      } catch (_) {}
+
+        timetableMutationEpoch++;
+        pendingGeneratedEntries = [];
+        box.classList.add("hidden");
+
+        await reloadTimetableData(true);
+
+        const savedCount = res.saved ?? toSave.length;
+        addNotification(`Auto-generated timetable saved for ${className(classId)} (${savedCount} periods).`, "success");
+        logAudit("generate", "Timetable", `Auto-generated and saved ${savedCount} periods for ${className(classId)}.`);
+        toast(`Generated timetable saved permanently for ${className(classId)} (${savedCount} periods).`, "success");
+      } catch (err) {
+        console.error("Save generated timetable failed:", err);
+        setButtonsDisabled(false);
+        toast(`Failed to save timetable to database: ${err.message}`, "error", 6000);
+      } finally {
+        showLoadingOverlay(false);
+      }
     };
 
     document.getElementById("gen-save-btn").addEventListener("click", () => saveGenerated(true));
@@ -4668,47 +4808,83 @@ function getWeekRange(offsetWeeks) {
 function renderCalendarPage() {
   const { monday, saturday } = getWeekRange(calendarWeekOffset);
   const fmt = d => d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-  document.getElementById("cal-range-label").textContent = `${fmt(monday)} — ${fmt(saturday)}${calendarWeekOffset === 0 ? " (this week)" : ""}`;
+  const rangeLabel = document.getElementById("cal-range-label");
+  if (rangeLabel) {
+    rangeLabel.textContent = `${fmt(monday)} — ${fmt(saturday)}${calendarWeekOffset === 0 ? " (this week)" : ""}`;
+  }
 
   const now = new Date();
   const isCurrentWeek = calendarWeekOffset === 0;
   const todayIdx = now.getDay();
   const todayName = isCurrentWeek && todayIdx >= 1 && todayIdx <= 6 ? DAYS[todayIdx - 1] : null;
 
-  // Refresh calendar class filter dropdown options
+  // Always keep calendar class filter dropdown options synced while preserving selection
   const calClassFilter = document.getElementById("cal-filter-class");
-  if (calClassFilter && calClassFilter.options.length <= 1) {
+  if (calClassFilter) {
     const cur = calClassFilter.value;
     calClassFilter.innerHTML = `<option value="">All Classes</option>` +
       optionsFromList(getClasses(), "id", c => `${c.name} - ${c.section || 'A'}`);
-    calClassFilter.value = cur;
+    if (cur && Array.from(calClassFilter.options).some(o => o.value === cur)) {
+      calClassFilter.value = cur;
+    }
   }
 
   const selectedClass = calClassFilter?.value || "";
-  const tt = getTimetable();
+  const tt = getTimetable().filter(e => e.status !== "cancelled");
   const filteredTt = selectedClass ? tt.filter(e => String(e.classId) === String(selectedClass)) : tt;
 
+  const toLocalIso = (d) => {
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+
+  const dayColumns = DAYS.map((d, i) => {
+    const date = new Date(monday);
+    date.setDate(monday.getDate() + i);
+    return {
+      key: d,
+      isoDate: toLocalIso(date),
+      shortDate: date.toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+      isToday: d === todayName
+    };
+  });
+
   const table = document.getElementById("calendar-grid");
-  let head = `<thead><tr><th class="slot-col">Time</th>${DAYS.map((d, i) => {
-    const date = new Date(monday); date.setDate(monday.getDate() + i);
-    return `<th${d === todayName ? ' class="today-col"' : ""}>${d}<br><span class="muted small">${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span></th>`;
-  }).join("")}</tr></thead>`;
+  if (!table) return;
+
+  let head = `<thead><tr><th class="slot-col">Time</th>${dayColumns.map(col =>
+    `<th${col.isToday ? ' class="today-col"' : ""}>${col.key}<br><span class="muted small">${col.shortDate}</span></th>`
+  ).join("")}</tr></thead>`;
 
   let body = "<tbody>";
   SLOTS.forEach(slot => {
     body += `<tr><td class="slot-col">${slot.label}</td>`;
-    DAYS.forEach(day => {
-      const entries = filteredTt.filter(e => e.day === day && (e.slotId === slot.id || normalizeSlotId(e.slotId) === slot.id));
-      body += `<td${day === todayName ? ' class="today-col"' : ""}><div class="tt-cell">`;
+    dayColumns.forEach(col => {
+      const entries = filteredTt.filter(e => {
+        const slotMatches = e.slotId === slot.id || normalizeSlotId(e.slotId) === slot.id;
+        if (!slotMatches) return false;
+        if (e.timetableDate) {
+          return String(e.timetableDate).slice(0, 10) === col.isoDate;
+        }
+        return e.day === col.key;
+      });
+      body += `<td${col.isToday ? ' class="today-col"' : ""}><div class="tt-cell">`;
       if (entries.length) {
         entries.forEach(e => {
           const isMakeup = Boolean(e.isMakeup || e.entryType === "makeup");
-          const themeClass = getSubjectThemeClass(subjectCode(e.subjectId) || subjectName(e.subjectId));
-          body += `<div class="tt-entry ${themeClass}${isMakeup ? " tt-card-makeup" : ""}" data-cal-edit="${e.id}" style="${isMakeup ? "border-left:3px solid var(--accent-orange, #f59e0b);" : ""} cursor:pointer;" title="Click to view/edit • ${escapeHtml(subjectName(e.subjectId))} • ${escapeHtml(className(e.classId))} • ${escapeHtml(teacherName(e.teacherId))}">
-            <strong>${isMakeup ? '<span class="badge-makeup-sm">Makeup</span> ' : ""}${escapeHtml(subjectName(e.subjectId))}</strong>
-            <span>${escapeHtml(className(e.classId))}</span>
-            <span>${escapeHtml(roomName(e.roomId))} • ${escapeHtml(teacherName(e.teacherId))}</span>
-            ${isMakeup && e.makeupDate ? `<span class="small" style="font-size:0.7rem;color:#fcd34d;">Date: ${escapeHtml(e.makeupDate)}</span>` : ""}
+          const sName = entrySubjectName(e);
+          const sCode = entrySubjectCode(e);
+          const cName = entryClassName(e);
+          const rName = entryRoomName(e);
+          const tName = entryTeacherName(e);
+          const timeRange = entryTimeRange(e);
+          const displayDate = e.timetableDate ? String(e.timetableDate).slice(0, 10) : col.shortDate;
+          const themeClass = getSubjectThemeClass(sCode || sName);
+          body += `<div class="tt-entry ${themeClass}${isMakeup ? " tt-card-makeup" : ""}" data-cal-edit="${e.id}" style="${isMakeup ? "border-left:3px solid var(--accent-orange, #f59e0b);" : ""} cursor:pointer;" title="Click to view/edit • ${escapeHtml(sName)} • ${escapeHtml(cName)} • ${escapeHtml(tName)} • ${escapeHtml(timeRange)}">
+            <strong>${isMakeup ? '<span class="badge-makeup-sm">Makeup</span> ' : ""}${escapeHtml(sName)}</strong>
+            <span>${escapeHtml(cName)}</span>
+            <span>${escapeHtml(rName)} • ${escapeHtml(tName)}</span>
+            <span class="small" style="font-size:0.7rem; opacity:0.9;">📅 ${escapeHtml(displayDate)} • 🕒 ${escapeHtml(timeRange)}</span>
             <div style="margin-top:4px; display:flex; gap:4px;">
               <button type="button" class="btn btn-ghost-sm" data-cal-edit-btn="${e.id}" style="padding:0.15rem 0.4rem; font-size:0.7rem;">Edit</button>
               <button type="button" class="btn btn-ghost-sm" data-cal-del-btn="${e.id}" style="padding:0.15rem 0.4rem; font-size:0.7rem; color:var(--danger, #ef4444);">Delete</button>
@@ -4716,7 +4892,7 @@ function renderCalendarPage() {
           </div>`;
         });
       } else {
-        body += `<button type="button" class="tt-add-cell" data-cal-add-day="${day}" data-cal-add-slot="${slot.id}" title="Add entry on ${day} ${slot.label}">+</button>`;
+        body += `<button type="button" class="tt-add-cell" data-cal-add-day="${col.key}" data-cal-add-slot="${slot.id}" title="Add entry on ${col.key} ${slot.label}">+</button>`;
       }
       body += `</div></td>`;
     });
