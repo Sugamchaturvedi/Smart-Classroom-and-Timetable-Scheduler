@@ -698,9 +698,15 @@
               <div class="field">
                 <label for="gen-class">Target Class / Section</label>
                 <select id="gen-class" required></select>
-                <div id="gen-existing-warning" class="hidden" style="margin-top:0.6rem; padding:0.6rem 0.9rem; border-radius:var(--radius-sm); background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); font-size:0.85rem; display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
+                <div id="gen-existing-warning" class="hidden" style="margin-top:0.6rem; padding:0.6rem 0.9rem; border-radius:var(--radius-sm); background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); font-size:0.85rem; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
                   <span id="gen-existing-warning-text"></span>
-                  <button type="button" class="btn btn-danger btn-ghost-sm" id="gen-warn-clear-btn" style="padding:0.25rem 0.6rem; font-size:0.78rem;">Delete Existing</button>
+                  <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+                    <label style="display:inline-flex; align-items:center; gap:0.35rem; font-size:0.8rem; cursor:pointer; margin:0;">
+                      <input type="checkbox" id="gen-replace-existing" checked />
+                      <span>Replace existing on generate &amp; save</span>
+                    </label>
+                    <button type="button" class="btn btn-danger btn-ghost-sm" id="gen-warn-clear-btn" style="padding:0.25rem 0.6rem; font-size:0.78rem;">Delete Existing</button>
+                  </div>
                 </div>
               </div>
 
@@ -722,6 +728,35 @@
 
               <button type="submit" class="btn btn-primary">Generate Timetable</button>
             </form>
+
+            <div id="gen-status-panel" style="margin-top:1.25rem; padding:1rem; border-radius:var(--radius-md); border:1px solid var(--border-subtle); background:rgba(255,255,255,0.02);">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+                <strong style="font-size:0.92rem;">⚙️ Generator Execution &amp; Validation Status</strong>
+                <span id="gen-status-badge" class="badge badge-info">Ready to Generate</span>
+              </div>
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:0.65rem; font-size:0.82rem;">
+                <div style="padding:0.55rem 0.75rem; border-radius:var(--radius-sm); background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle);">
+                  <div class="muted" style="font-size:0.74rem;">Classes Scheduled</div>
+                  <strong id="gen-stat-scheduled" style="font-size:1.05rem;">0</strong>
+                </div>
+                <div style="padding:0.55rem 0.75rem; border-radius:var(--radius-sm); background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle);">
+                  <div class="muted" style="font-size:0.74rem;">Teachers Assigned</div>
+                  <strong id="gen-stat-teachers" style="font-size:1.05rem;">0</strong>
+                </div>
+                <div style="padding:0.55rem 0.75rem; border-radius:var(--radius-sm); background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle);">
+                  <div class="muted" style="font-size:0.74rem;">Rooms Utilized</div>
+                  <strong id="gen-stat-rooms" style="font-size:1.05rem;">0</strong>
+                </div>
+                <div style="padding:0.55rem 0.75rem; border-radius:var(--radius-sm); background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle);">
+                  <div class="muted" style="font-size:0.74rem;">Remaining Unscheduled</div>
+                  <strong id="gen-stat-unscheduled" style="font-size:1.05rem;">0</strong>
+                </div>
+                <div style="padding:0.55rem 0.75rem; border-radius:var(--radius-sm); background:rgba(255,255,255,0.03); border:1px solid var(--border-subtle);">
+                  <div class="muted" style="font-size:0.74rem;">Final Validation</div>
+                  <strong id="gen-stat-validation" style="font-size:0.9rem;">Pending</strong>
+                </div>
+              </div>
+            </div>
 
             <div id="generate-result" class="generate-result hidden"></div>
           </div>
@@ -2502,7 +2537,7 @@
     </div>
   </div>
 
-  <script src="script.js?v=3"></script>
+  <script src="script.js?v=4"></script>
 </body>
 
 </html>

@@ -3,7 +3,7 @@
    API endpoints (/api/) are NEVER cached by the service worker to prevent
    stale authentication or directory race conditions. */
 
-const CACHE_NAME = "smart-scheduler-cache-v3";
+const CACHE_NAME = "smart-scheduler-cache-v4";
 const APP_SHELL = ["./", "./index.html", "./style.css", "./script.js", "./manifest.json"];
 
 self.addEventListener("install", event => {

@@ -15,11 +15,17 @@ router.get("/", authenticate, async (req, res) => {
                 s.name,
                 s.weekly_periods AS "weeklyPeriods",
                 s.subject_type AS "type",
-                d.name AS department
+                s.department_id AS "departmentId",
+                d.name AS department,
+                MIN(ts.teacher_id) AS "facultyId",
+                COALESCE(array_agg(DISTINCT ts.teacher_id) FILTER (WHERE ts.teacher_id IS NOT NULL), '{}') AS "eligibleTeacherIds"
              FROM subjects s
              LEFT JOIN departments d
              ON d.id = s.department_id
+             LEFT JOIN teacher_subjects ts
+             ON ts.subject_id = s.id
              WHERE s.is_active = TRUE
+             GROUP BY s.id, d.name
              ORDER BY s.code`
         );
 

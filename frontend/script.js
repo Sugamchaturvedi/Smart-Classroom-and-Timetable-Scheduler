@@ -196,7 +196,10 @@ function normalizeSubject(x) {
     id: String(x.id ?? x.subject_id ?? x.subjectId),
     code: x.code ?? x.subject_code ?? x.subjectCode ?? "",
     name: x.name ?? x.subject_name ?? x.subjectName ?? "Unnamed Subject",
+    type: x.type ?? x.subject_type ?? "Theory",
+    departmentId: x.department_id ?? x.departmentId ?? null,
     facultyId: x.faculty_id ?? x.facultyId ?? x.teacher_id ?? x.teacherId ?? null,
+    eligibleTeacherIds: Array.isArray(x.eligibleTeacherIds) ? x.eligibleTeacherIds.map(String) : [],
     weeklyPeriods: Number(x.weekly_periods ?? x.weeklyPeriods ?? 1)
   };
 }
@@ -686,19 +689,11 @@ function openConflictModal(conflicts = [], onOverride = null, warnings = [], onP
   const user = getStoredApiUser();
   const isAdmin = user && (user.role === "ADMIN" || user.role === "Administrator");
 
-  // Configure action buttons
+  // Configure action buttons: Hard constraints CANNOT be overridden in manual scheduling
   if (overrideBtn) {
     const cloneOverride = overrideBtn.cloneNode(true);
     overrideBtn.parentNode.replaceChild(cloneOverride, overrideBtn);
-    if (hardErrors.length > 0 && isAdmin && typeof onOverride === "function") {
-      cloneOverride.classList.remove("hidden");
-      cloneOverride.addEventListener("click", () => {
-        conflictModal.close();
-        onOverride();
-      });
-    } else {
-      cloneOverride.classList.add("hidden");
-    }
+    cloneOverride.classList.add("hidden");
   }
 
   if (proceedBtn) {
@@ -718,8 +713,8 @@ function openConflictModal(conflicts = [], onOverride = null, warnings = [], onP
 
   if (noteEl) {
     if (hardErrors.length > 0) {
-      noteEl.textContent = "Hard constraints must be resolved before this timetable slot can be scheduled. Choose an alternate slot, teacher, or classroom.";
-      noteEl.style.color = "var(--text-muted)";
+      noteEl.textContent = "Hard constraints cannot be bypassed. Change the teacher, room, section, or time slot to resolve every conflict before saving.";
+      noteEl.style.color = "#fca5a5";
     } else {
       noteEl.textContent = "Only soft scheduling preference warnings detected. You may proceed and save this timetable entry, or cancel to adjust.";
       noteEl.style.color = "#fde68a";
@@ -2020,23 +2015,34 @@ function getUpcomingEntries(limit) {
 function findConflicts(entry, excludeId) {
   const conflicts = [];
   getTimetable().forEach(e => {
-    if (e.id === excludeId) return;
-    if (e.day !== entry.day || e.slotId !== entry.slotId) return;
-    if (e.teacherId === entry.teacherId) {
-      conflicts.push(`Teacher conflict: ${teacherName(entry.teacherId)} is already teaching ${className(e.classId)} in ${roomName(e.roomId)} on ${entry.day} at ${slotLabel(entry.slotId)}.`);
+    if (e.status === "cancelled") return;
+    if (String(e.id) === String(excludeId)) return;
+    if (e.day !== entry.day || normalizeSlotId(e.slotId) !== normalizeSlotId(entry.slotId)) return;
+    if (String(e.teacherId) === String(entry.teacherId)) {
+      conflicts.push(`Teacher conflict: ${entryTeacherName(entry)} is already teaching ${entryClassName(e)} in ${entryRoomName(e)} on ${entry.day} at ${slotLabel(entry.slotId)}.`);
     }
-    if (e.roomId === entry.roomId) {
-      conflicts.push(`Room conflict: ${roomName(entry.roomId)} is already booked for ${className(e.classId)} (${subjectName(e.subjectId)}) on ${entry.day} at ${slotLabel(entry.slotId)}.`);
+    if (String(e.roomId) === String(entry.roomId)) {
+      conflicts.push(`Room conflict: ${entryRoomName(entry)} is already booked for ${entryClassName(e)} (${entrySubjectName(e)}) on ${entry.day} at ${slotLabel(entry.slotId)}.`);
     }
-    if (e.classId === entry.classId) {
-      conflicts.push(`Class conflict: ${className(entry.classId)} already has ${subjectName(e.subjectId)} scheduled on ${entry.day} at ${slotLabel(entry.slotId)}.`);
+    if (entry.sectionId && e.sectionId && String(e.sectionId) === String(entry.sectionId)) {
+      conflicts.push(`Section conflict: ${entryClassName(entry)} already has ${entrySubjectName(e)} scheduled on ${entry.day} at ${slotLabel(entry.slotId)}.`);
+    } else if (String(e.classId) === String(entry.classId)) {
+      conflicts.push(`Class conflict: ${entryClassName(entry)} already has ${entrySubjectName(e)} scheduled on ${entry.day} at ${slotLabel(entry.slotId)}.`);
     }
   });
 
   const rObj = getRooms().find(x => String(x.id) === String(entry.roomId));
   const cObj = getClasses().find(x => String(x.id) === String(entry.classId));
+  const sObj = getSubjects().find(x => String(x.id) === String(entry.subjectId));
   if (rObj && cObj && rObj.capacity && cObj.students && rObj.capacity < cObj.students) {
-    conflicts.push(`Room capacity (${rObj.capacity}) is smaller than class strength (${cObj.students}).`);
+    conflicts.push(`Room capacity insufficient: Section strength is ${cObj.students}, but selected room capacity is ${rObj.capacity}.`);
+  }
+  if (rObj && sObj) {
+    const sIsLab = String(sObj.type || "").toLowerCase().includes("lab") || /\blab\b/i.test(sObj.name || "") || /\blab\b/i.test(sObj.code || "");
+    const rIsLab = String(rObj.type || "").toLowerCase().includes("lab") || /\blab\b/i.test(rObj.number || "");
+    if (sIsLab && !rIsLab) {
+      conflicts.push(`Laboratory room required: "${sObj.name}" cannot be placed in ${rObj.type} (${rObj.number}).`);
+    }
   }
 
   return conflicts;
@@ -2271,7 +2277,7 @@ function wireTimetableDragAndDrop(table) {
         }
       };
       if (conflicts.length) {
-        openConflictModal(conflicts, () => commitMove(true));
+        openConflictModal(conflicts, null);
       } else {
         commitMove(false);
       }
@@ -2459,6 +2465,7 @@ function openTimetableForm(editId, presetDay, presetSlot) {
         const slot = document.getElementById("f-slot")?.value;
         const clsId = document.getElementById("f-class")?.value;
         const secId = document.getElementById("f-section")?.value;
+        const subId = document.getElementById("f-subject")?.value;
         const tId = document.getElementById("f-teacher")?.value;
         const rId = document.getElementById("f-room")?.value;
 
@@ -2477,6 +2484,7 @@ function openTimetableForm(editId, presetDay, presetSlot) {
             slot_id: slot,
             class_id: clsId || "",
             section_id: secId || "",
+            subject_id: subId || "",
             teacher_id: tId || "",
             room_id: rId || "",
             exclude_id: editId || ""
@@ -2485,12 +2493,16 @@ function openTimetableForm(editId, presetDay, presetSlot) {
           const res = await apiRequest(`/timetable/availability?${query.toString()}`);
           if (!res || !res.success) return;
 
-          // Update Room badge
+          // Update Room badge (including capacity & lab suitability conflicts)
           if (rId && badgeRoom) {
             const roomStatus = res.selectedResourceStatus?.room;
+            const roomCapIssue = (res.conflicts || []).find(c => c.type === "ROOM_CAPACITY" || c.type === "LAB_ROOM_REQUIRED" || c.type === "ROOM_UNAVAILABLE");
             if (roomStatus === "Occupied") {
               badgeRoom.className = "badge badge-occupied";
               badgeRoom.textContent = "Room: Occupied";
+            } else if (roomCapIssue) {
+              badgeRoom.className = "badge badge-occupied";
+              badgeRoom.textContent = roomCapIssue.type === "ROOM_CAPACITY" ? "Room: Capacity Too Small" : "Room: Unsuitable";
             } else {
               badgeRoom.className = "badge badge-available";
               badgeRoom.textContent = "Room: Available";
@@ -4279,6 +4291,23 @@ function updateGeneratorExistingWarning() {
   }
 }
 
+function setGeneratorStatus(statusText, badgeVariant = "info", stats = {}) {
+  const badge = document.getElementById("gen-status-badge");
+  if (badge) {
+    badge.className = `badge badge-${badgeVariant}`;
+    badge.textContent = statusText;
+  }
+  const setText = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+  setText("gen-stat-scheduled", stats.scheduled ?? 0);
+  setText("gen-stat-teachers", stats.teachersAssigned ?? 0);
+  setText("gen-stat-rooms", stats.roomsUtilized ?? 0);
+  setText("gen-stat-unscheduled", stats.unresolved ?? 0);
+  setText("gen-stat-validation", stats.validationText ?? "Pending");
+}
+
 function renderGeneratePage() {
   const classSel = document.getElementById("gen-class");
   const roomsSel = document.getElementById("gen-rooms");
@@ -4286,7 +4315,7 @@ function renderGeneratePage() {
   classSel.innerHTML = optionsFromList(
     getClasses(),
     "id",
-    c => `${c.name} - ${c.section}`,
+    c => `${c.name} - ${c.section} (${c.students} students)`,
     true,
     "Select a class"
   );
@@ -4302,8 +4331,18 @@ function renderGeneratePage() {
   generatorSubjectState = new Map();
   renderGenSubjectList();
 
-  document.getElementById("generate-result").classList.add("hidden");
-  document.getElementById("generate-result").innerHTML = "";
+  const resBox = document.getElementById("generate-result");
+  if (resBox) {
+    resBox.classList.add("hidden");
+    resBox.innerHTML = "";
+  }
+  setGeneratorStatus("Ready to Generate", "info", {
+    scheduled: 0,
+    teachersAssigned: 0,
+    roomsUtilized: 0,
+    unresolved: 0,
+    validationText: "Pending"
+  });
 
   updateGeneratorExistingWarning();
 
@@ -4379,11 +4418,12 @@ function renderGenSubjectList() {
       const teacher = state.teacherId ? getTeachers().find(t => String(t.id) === String(state.teacherId)) : null;
       const teacherValue = teacher ? teacher.name : "";
 
+      const isLab = String(subject.type || "").toLowerCase().includes("lab");
       return `
         <div class="gen-subject-row" data-subject-row="${escapeHtml(subject.id)}">
           <label class="chip-check" style="min-width:0;">
             <input type="checkbox" class="gen-sub-check" value="${escapeHtml(subject.id)}" ${state.selected ? "checked" : ""}>
-            <span>${escapeHtml(subject.code)} — ${escapeHtml(subject.name)}</span>
+            <span>${escapeHtml(subject.code)} — ${escapeHtml(subject.name)} <small class="badge ${isLab ? "badge-warning" : "badge-soft"}" style="font-size:0.68rem; margin-left:0.25rem;">${escapeHtml(subject.type || "Theory")}</small></span>
           </label>
           <input type="text" class="gen-sub-teacher" list="gen-teacher-options" data-subject="${escapeHtml(subject.id)}" value="${escapeHtml(teacherValue)}" placeholder="Assign teacher" ${state.selected ? "" : "disabled"} style="min-width:220px;padding:.45rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-input);color:var(--text-main);" />
           <input type="number" class="gen-sub-periods" data-subject="${escapeHtml(subject.id)}" min="1" max="7" value="${state.periods}" ${state.selected ? "" : "disabled"} style="width:64px;padding:.35rem;border:1px solid var(--border);border-radius:6px;background:var(--bg-input);color:var(--text-main);" title="Weekly periods" />
@@ -4495,7 +4535,7 @@ function initGeneratePage() {
   }
 }
 
-function runGenerator() {
+async function runGenerator() {
   const classId = document.getElementById("gen-class").value;
   if (!classId) {
     toast("Please choose a class first.", "error");
@@ -4528,8 +4568,8 @@ function runGenerator() {
     }
 
     requests.push({
-      subjectId: String(subject.id),
-      teacherId: String(teacher.id),
+      subject_id: Number(subject.id),
+      teacher_id: Number(teacher.id),
       periods: Math.max(1, Math.min(7, Number(state.periods) || 1))
     });
   });
@@ -4540,116 +4580,48 @@ function runGenerator() {
   }
 
   const totalRequestedPeriods = requests.reduce((sum, r) => sum + r.periods, 0);
-  const weeklyCapacity = DAYS.length * Math.max(1, Math.min(SLOTS.length, maxPeriods));
-
-  if (totalRequestedPeriods > weeklyCapacity) {
-    toast(`Requested ${totalRequestedPeriods} periods, but this class has only ${weeklyCapacity} available weekly slots with the current daily limit.`, "error");
-    return;
-  }
-
-  showLoadingOverlay(true);
-  setTimeout(() => {
-    const result = generateTimetableFor(classId, requests, roomIds, maxPeriods);
-    showLoadingOverlay(false);
-    renderGeneratorResult(classId, result);
-  }, 350);
-}
-
-function generateTimetableFor(classId, requests, roomIds, maxPeriodsPerDay) {
-  const slotsForDay = SLOTS.slice(0, Math.max(1, Math.min(SLOTS.length, maxPeriodsPerDay)));
-  const baseCombos = [];
-  DAYS.forEach(day => slotsForDay.forEach(slot => baseCombos.push({ day, slotId: slot.id })));
-
+  const existingCount = getTimetable().filter(e => String(e.classId) === String(classId) && e.status !== "cancelled").length;
+  const replaceCheckbox = document.getElementById("gen-replace-existing");
+  const replaceExisting = existingCount > 0 ? (replaceCheckbox ? Boolean(replaceCheckbox.checked) : true) : false;
   const targetClassObj = getClasses().find(c => String(c.id) === String(classId));
-  const targetSectionId = targetClassObj?.sectionId || (targetClassObj?.sections?.[0]?.id != null ? String(targetClassObj.sections[0].id) : "1");
 
-  const existing = getTimetable().filter(e => e.status !== "cancelled");
-  const isTeacherBusy = (day, slotId, teacherId, extra) =>
-    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.teacherId) === String(teacherId)) ||
-    extra.some(e => e.day === day && e.slotId === slotId && String(e.teacherId) === String(teacherId));
-  const isRoomBusy = (day, slotId, roomId, extra) =>
-    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.roomId) === String(roomId)) ||
-    extra.some(e => e.day === day && e.slotId === slotId && String(e.roomId) === String(roomId));
-  const isClassBusy = (day, slotId, extra) =>
-    existing.some(e => e.day === day && normalizeSlotId(e.slotId) === slotId && String(e.classId) === String(classId)) ||
-    extra.some(e => e.day === day && e.slotId === slotId && String(e.classId) === String(classId));
+  setGeneratorStatus("Generating", "warning", {
+    scheduled: 0,
+    teachersAssigned: 0,
+    roomsUtilized: 0,
+    unresolved: totalRequestedPeriods,
+    validationText: "Running constraint solver..."
+  });
+  showLoadingOverlay(true);
 
-  function shuffled(arr) {
-    const a = arr.slice();
-    for (let i = a.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [a[i], a[j]] = [a[j], a[i]];
-    }
-    return a;
-  }
-
-  let bestAssigned = [];
-  let bestUnresolved = requests.flatMap(r => Array(r.periods).fill(r));
-
-  const ATTEMPTS = 25;
-  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    const jobOrder = shuffled(requests.flatMap(r => Array(r.periods).fill(r)));
-    const assigned = [];
-    const unresolved = [];
-
-    jobOrder.forEach(req => {
-      const combos = shuffled(baseCombos);
-      let placed = false;
-
-      for (const combo of combos) {
-        if (isClassBusy(combo.day, combo.slotId, assigned)) continue;
-        if (isTeacherBusy(combo.day, combo.slotId, req.teacherId, assigned)) continue;
-
-        const freeRooms = roomIds.filter(rid => !isRoomBusy(combo.day, combo.slotId, rid, assigned));
-        if (!freeRooms.length) continue;
-
-        // Distribute generated periods across all selected rooms instead of
-        // always taking the first room in the selection. The least-used free
-        // room is preferred; ties are randomized so repeated generations do
-        // not produce the same room pattern.
-        const roomUsage = new Map();
-        roomIds.forEach(rid => {
-          roomUsage.set(rid,
-            existing.filter(e => e.roomId === rid).length +
-            assigned.filter(e => e.roomId === rid).length
-          );
-        });
-
-        const lowestUsage = Math.min(...freeRooms.map(rid => roomUsage.get(rid)));
-        const balancedRooms = freeRooms.filter(rid => roomUsage.get(rid) === lowestUsage);
-        const freeRoom = balancedRooms[Math.floor(Math.random() * balancedRooms.length)];
-
-        assigned.push({
-          id: uid("tt"),
-          day: combo.day,
-          slotId: combo.slotId,
-          classId: String(classId),
-          sectionId: String(targetSectionId),
-          subjectId: String(req.subjectId),
-          teacherId: String(req.teacherId),
-          roomId: String(freeRoom),
-          overridden: false
-        });
-        placed = true;
-        break;
-      }
-
-      if (!placed) unresolved.push(req);
+  try {
+    const res = await apiRequest("/scheduler/generate", {
+      method: "POST",
+      body: JSON.stringify({
+        academic_year_id: 1,
+        class_id: Number(classId),
+        section_id: targetClassObj?.sectionId ? Number(targetClassObj.sectionId) : null,
+        requests,
+        room_ids: roomIds.map(id => Number(id)),
+        max_periods_per_day: maxPeriods,
+        replace_existing: replaceExisting,
+        save: false
+      })
     });
 
-    if (unresolved.length < bestUnresolved.length) {
-      bestAssigned = assigned;
-      bestUnresolved = unresolved;
-    }
-
-    if (unresolved.length === 0) {
-      bestAssigned = assigned;
-      bestUnresolved = unresolved;
-      break;
-    }
+    renderGeneratorResult(classId, res, replaceExisting);
+  } catch (err) {
+    console.error("Zero-conflict generator error:", err);
+    const errPayload = err.payload || {
+      status: "Generation Failed",
+      message: err.message,
+      reasons: [err.message],
+      statistics: { scheduled: 0, teachersAssigned: 0, roomsUtilized: 0, unresolved: totalRequestedPeriods }
+    };
+    renderGeneratorFailure(classId, errPayload, totalRequestedPeriods);
+  } finally {
+    showLoadingOverlay(false);
   }
-
-  return { assigned: bestAssigned, unresolved: bestUnresolved };
 }
 
 function showLoadingOverlay(show) {
@@ -4668,128 +4640,222 @@ function showLoadingOverlay(show) {
 }
 
 let pendingGeneratedEntries = [];
-function renderGeneratorResult(classId, result) {
-  pendingGeneratedEntries = result.assigned;
+
+function renderGeneratorFailure(classId, payload, totalRequestedPeriods = 0) {
+  pendingGeneratedEntries = [];
+  const statusLabel = payload?.status === "Validation Failed" ? "Validation Failed" : "Generation Failed";
+  const stats = payload?.statistics || {};
+  const unresolvedCount = stats.unresolved ?? totalRequestedPeriods;
+  const reasons = Array.isArray(payload?.reasons) && payload.reasons.length
+    ? payload.reasons
+    : [payload?.message || "Unable to find a complete conflict-free schedule."];
+  const suggestions = Array.isArray(payload?.suggestions) && payload.suggestions.length
+    ? payload.suggestions
+    : [
+        "Verify selected rooms meet section student strength and Laboratory room requirements.",
+        "Check teacher availability and weekly/daily hour limits in Timetable Rules.",
+        "Add more candidate classrooms or adjust requested periods."
+      ];
+
+  setGeneratorStatus(statusLabel, "danger", {
+    scheduled: 0,
+    teachersAssigned: stats.teachersAssigned ?? 0,
+    roomsUtilized: stats.roomsUtilized ?? 0,
+    unresolved: unresolvedCount,
+    validationText: "Failed"
+  });
+
+  const box = document.getElementById("generate-result");
+  if (!box) return;
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="gen-summary" style="margin-bottom:0.75rem;">
+      <span class="badge badge-danger">${escapeHtml(statusLabel)}</span>
+      <span class="badge badge-warning">${unresolvedCount} period(s) unscheduled</span>
+    </div>
+    <div class="gen-diag-box" style="padding:1rem; border-radius:var(--radius-sm); background:rgba(239,68,68,0.08); border:1px solid rgba(239,68,68,0.35);">
+      <strong style="color:#f87171; font-size:0.95rem;">⛔ Could not generate a valid conflict-free timetable for ${escapeHtml(className(classId))}</strong>
+      <p class="muted small" style="margin:0.35rem 0 0.65rem 0;">No partial or conflicting timetable was created. Resolve the following constraint issue(s) and try again:</p>
+      <ul style="margin:0 0 0.75rem 0; padding-left:1.25rem; font-size:0.85rem; color:#fecaca; line-height:1.55;">
+        ${reasons.map(r => `<li>${escapeHtml(r)}</li>`).join("")}
+      </ul>
+      <div style="font-size:0.82rem; color:var(--text-muted); border-top:1px solid rgba(239,68,68,0.2); padding-top:0.6rem;">
+        <strong>💡 Recommended Corrective Actions:</strong>
+        <ul style="margin:0.3rem 0 0 0; padding-left:1.25rem;">
+          ${suggestions.map(s => `<li>${escapeHtml(s)}</li>`).join("")}
+        </ul>
+      </div>
+    </div>`;
+  toast(reasons[0], "error", 6000);
+}
+
+function renderGeneratorResult(classId, apiResult, replaceExistingDefault = true) {
+  const rawEntries = Array.isArray(apiResult?.timetable)
+    ? apiResult.timetable
+    : (Array.isArray(apiResult?.assigned) ? apiResult.assigned : []);
+
+  const mappedEntries = rawEntries.map(e => ({
+    id: uid("tt"),
+    day: e.day_of_week || e.day,
+    slotId: normalizeSlotId(e.slot_code || e.time_slot_id || e.slotId),
+    timeSlotId: e.time_slot_id,
+    classId: String(e.class_id ?? e.classId ?? classId),
+    sectionId: String(e.section_id ?? e.sectionId ?? "1"),
+    subjectId: String(e.subject_id ?? e.subjectId),
+    subjectName: e.subject_name || "",
+    subjectCode: e.subject_code || "",
+    subjectType: e.subject_type || "",
+    teacherId: String(e.teacher_id ?? e.teacherId),
+    teacherName: e.teacher_name || "",
+    roomId: String(e.room_id ?? e.roomId),
+    roomNumber: e.room_number || "",
+    roomType: e.room_type || "",
+    roomCapacity: e.room_capacity || null,
+    slotLabel: e.slot_label || "",
+    overridden: false
+  }));
+
+  pendingGeneratedEntries = mappedEntries;
   const box = document.getElementById("generate-result");
   box.classList.remove("hidden");
-  const successCount = result.assigned.length;
-  const failCount = result.unresolved.length;
+  const successCount = mappedEntries.length;
+  const stats = apiResult?.statistics || {};
+  const uniqueTeachersCount = stats.teachersAssigned ?? new Set(mappedEntries.map(e => e.teacherId)).size;
+  const uniqueRoomsCount = stats.roomsUtilized ?? new Set(mappedEntries.map(e => e.roomId)).size;
+  const validationPassed = apiResult?.validation?.passed !== false && successCount > 0;
 
-  let html = `<div class="gen-summary">
-    <span class="badge badge-success">${successCount} periods placed</span>
-    ${failCount ? `<span class="badge badge-danger">${failCount} periods unplaced</span>` : `<span class="badge badge-info">Fully scheduled 🎉</span>`}
+  if (!validationPassed || successCount === 0) {
+    renderGeneratorFailure(classId, apiResult || { status: "Validation Failed", reasons: ["No valid periods generated."] });
+    return;
+  }
+
+  setGeneratorStatus("Successfully Generated", "success", {
+    scheduled: successCount,
+    teachersAssigned: uniqueTeachersCount,
+    roomsUtilized: uniqueRoomsCount,
+    unresolved: 0,
+    validationText: "Passed (0 Hard Conflicts)"
+  });
+
+  let html = `<div class="gen-summary" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+    <span class="badge badge-success">${successCount} periods scheduled</span>
+    <span class="badge badge-info">✓ Validation Passed (0 Hard Conflicts)</span>
+    <span class="badge badge-soft">${uniqueTeachersCount} teacher(s) • ${uniqueRoomsCount} room(s)</span>
   </div>`;
 
-  if (successCount) {
-    html += `<div class="table-scroll"><table class="data-table"><thead><tr><th>Day</th><th>Time</th><th>Subject</th><th>Teacher</th><th>Room</th></tr></thead><tbody>`;
-    result.assigned.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.slotId.localeCompare(b.slotId));
-    result.assigned.forEach(e => {
-      html += `<tr><td>${e.day}</td><td>${slotLabel(e.slotId)}</td><td>${escapeHtml(subjectName(e.subjectId))}</td><td>${escapeHtml(teacherName(e.teacherId))}</td><td>${escapeHtml(roomName(e.roomId))}</td></tr>`;
-    });
-    html += `</tbody></table></div>`;
-  }
+  html += `<div class="table-scroll"><table class="data-table"><thead><tr><th>Day</th><th>Time</th><th>Subject</th><th>Teacher</th><th>Room</th></tr></thead><tbody>`;
+  mappedEntries.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.slotId.localeCompare(b.slotId));
+  mappedEntries.forEach(e => {
+    const sLabel = e.slotLabel || slotLabel(e.slotId);
+    const sDisplay = e.subjectName || subjectName(e.subjectId);
+    const tDisplay = e.teacherName || teacherName(e.teacherId);
+    const rDisplay = e.roomNumber || roomName(e.roomId);
+    const rCapInfo = e.roomCapacity ? ` (${e.roomType || "Room"}, Cap: ${e.roomCapacity})` : "";
+    html += `<tr><td>${escapeHtml(e.day)}</td><td>${escapeHtml(sLabel)}</td><td>${escapeHtml(sDisplay)}</td><td>${escapeHtml(tDisplay)}</td><td>${escapeHtml(rDisplay)}${escapeHtml(rCapInfo)}</td></tr>`;
+  });
+  html += `</tbody></table></div>`;
 
-  if (failCount) {
-    html += `<p class="badge badge-warning" style="display:block;margin-top:1rem;">⚠ Unable to schedule all requested periods without violating timetable rules.</p>
-      <ul class="conflict-list">${result.unresolved.map(r => `<li>${escapeHtml(subjectName(r.subjectId))} — one or more requested periods could not be placed.</li>`).join("")}</ul>
-      <div class="gen-diag-box" style="margin-top:1rem; padding:1rem; border-radius:var(--radius-sm); background:rgba(239,68,68,0.06); border:1px solid rgba(239,68,68,0.25);">
-        <strong style="color:#ef4444; font-size:0.9rem;">🔍 Unsatisfied Constraint Analysis:</strong>
-        <p class="muted small" style="margin:0.25rem 0 0.5rem 0;">The solver encountered tight constraint boundaries while optimizing this schedule:</p>
-        <ul style="margin:0; padding-left:1.25rem; font-size:0.83rem; color:var(--text-muted); line-height:1.5;">
-          <li><strong>Teacher Daily Workload:</strong> Maximum allowable periods per day reached on several days for assigned faculty.</li>
-          <li><strong>Fatigue Prevention:</strong> Consecutive period limits and mandatory break intervals prevented back-to-back slot packing.</li>
-          <li><strong>Classroom &amp; Section Contention:</strong> Candidate rooms were already occupied by other concurrent sessions during remaining slots.</li>
-        </ul>
-        <div style="margin-top:0.6rem; font-size:0.8rem; color:var(--text-muted);">
-          💡 <em>Suggestion:</em> Increase candidate classrooms, adjust maximum daily periods limit, or enable faculty workload balancing in Timetable Rules.
-        </div>
-      </div>`;
-  }
-
-  if (successCount) {
-    const existingCount = getTimetable().filter(e => String(e.classId) === String(classId)).length;
-    html += `<div class="field-row" style="margin-top:1rem; display:flex; gap:0.5rem; flex-wrap:wrap;">
-      <button class="btn btn-primary" id="gen-save-btn">${existingCount > 0 ? "Save &amp; Replace Existing Timetable" : "Save Generated Timetable"}</button>
-      ${existingCount > 0 ? `<button class="btn btn-secondary" id="gen-append-btn">Append to Existing</button>` : ""}
-      <button class="btn btn-ghost" id="gen-discard-btn">Discard</button>
-    </div>`;
-  }
+  const existingCount = getTimetable().filter(e => String(e.classId) === String(classId) && e.status !== "cancelled").length;
+  html += `<div class="field-row" style="margin-top:1rem; display:flex; gap:0.5rem; flex-wrap:wrap;">
+    <button class="btn btn-primary" id="gen-save-btn">${existingCount > 0 && replaceExistingDefault ? "Save &amp; Replace Existing Timetable" : "Save Generated Timetable"}</button>
+    ${existingCount > 0 && !replaceExistingDefault ? `<button class="btn btn-secondary" id="gen-append-btn">Append to Existing</button>` : ""}
+    <button class="btn btn-ghost" id="gen-discard-btn">Discard</button>
+  </div>`;
 
   box.innerHTML = html;
 
-  if (successCount) {
-    const saveGenerated = async (replaceExisting) => {
-      const saveBtn = document.getElementById("gen-save-btn");
-      const appendBtn = document.getElementById("gen-append-btn");
-      const discardBtn = document.getElementById("gen-discard-btn");
-      const setButtonsDisabled = (disabled) => {
-        if (saveBtn) saveBtn.disabled = disabled;
-        if (appendBtn) appendBtn.disabled = disabled;
-        if (discardBtn) discardBtn.disabled = disabled;
-      };
-
-      const toSave = [...pendingGeneratedEntries];
-      if (!toSave.length) {
-        toast("No generated timetable entries to save.", "warning");
-        return;
-      }
-
-      setButtonsDisabled(true);
-      showLoadingOverlay(true);
-      try {
-        const res = await apiRequest("/timetable/bulk", {
-          method: "POST",
-          body: JSON.stringify({
-            class_id: Number(classId),
-            academic_year_id: 1,
-            replace_existing: Boolean(replaceExisting),
-            entries: toSave.map(e => ({
-              academic_year_id: 1,
-              class_id: Number(e.classId || classId),
-              section_id: e.sectionId && !isNaN(Number(e.sectionId)) ? Number(e.sectionId) : null,
-              subject_id: Number(e.subjectId),
-              teacher_id: Number(e.teacherId),
-              room_id: Number(e.roomId),
-              day_of_week: e.day,
-              time_slot_id: e.slotId,
-              notes: e.notes || ""
-            }))
-          })
-        });
-
-        if (!res || res.success === false) {
-          throw new Error(res?.message || "Failed to save generated timetable to database.");
-        }
-
-        timetableMutationEpoch++;
-        pendingGeneratedEntries = [];
-        box.classList.add("hidden");
-
-        await reloadTimetableData(true);
-
-        const savedCount = res.saved ?? toSave.length;
-        addNotification(`Auto-generated timetable saved for ${className(classId)} (${savedCount} periods).`, "success");
-        logAudit("generate", "Timetable", `Auto-generated and saved ${savedCount} periods for ${className(classId)}.`);
-        toast(`Generated timetable saved permanently for ${className(classId)} (${savedCount} periods).`, "success");
-      } catch (err) {
-        console.error("Save generated timetable failed:", err);
-        setButtonsDisabled(false);
-        toast(`Failed to save timetable to database: ${err.message}`, "error", 6000);
-      } finally {
-        showLoadingOverlay(false);
-      }
+  const saveGenerated = async (replaceExisting) => {
+    const saveBtn = document.getElementById("gen-save-btn");
+    const appendBtn = document.getElementById("gen-append-btn");
+    const discardBtn = document.getElementById("gen-discard-btn");
+    const setButtonsDisabled = (disabled) => {
+      if (saveBtn) saveBtn.disabled = disabled;
+      if (appendBtn) appendBtn.disabled = disabled;
+      if (discardBtn) discardBtn.disabled = disabled;
     };
 
-    document.getElementById("gen-save-btn").addEventListener("click", () => saveGenerated(true));
-    const appendBtn = document.getElementById("gen-append-btn");
-    if (appendBtn) appendBtn.addEventListener("click", () => saveGenerated(false));
+    const toSave = [...pendingGeneratedEntries];
+    if (!toSave.length) {
+      toast("No generated timetable entries to save.", "warning");
+      return;
+    }
 
-    document.getElementById("gen-discard-btn").addEventListener("click", () => {
+    setButtonsDisabled(true);
+    showLoadingOverlay(true);
+    try {
+      const res = await apiRequest("/timetable/bulk", {
+        method: "POST",
+        body: JSON.stringify({
+          class_id: Number(classId),
+          academic_year_id: 1,
+          replace_existing: Boolean(replaceExisting),
+          entries: toSave.map(e => ({
+            academic_year_id: 1,
+            class_id: Number(e.classId || classId),
+            section_id: e.sectionId && !isNaN(Number(e.sectionId)) ? Number(e.sectionId) : null,
+            subject_id: Number(e.subjectId),
+            teacher_id: Number(e.teacherId),
+            room_id: Number(e.roomId),
+            day_of_week: e.day,
+            time_slot_id: e.timeSlotId || e.slotId,
+            notes: e.notes || ""
+          }))
+        })
+      });
+
+      if (!res || res.success === false) {
+        throw new Error(res?.message || "Failed to save generated timetable to database.");
+      }
+
+      timetableMutationEpoch++;
       pendingGeneratedEntries = [];
       box.classList.add("hidden");
-      toast("Generated timetable discarded.", "info");
+
+      await reloadTimetableData(true);
+
+      const savedCount = res.saved ?? toSave.length;
+      setGeneratorStatus("Successfully Generated", "success", {
+        scheduled: savedCount,
+        teachersAssigned: uniqueTeachersCount,
+        roomsUtilized: uniqueRoomsCount,
+        unresolved: 0,
+        validationText: "Saved & Verified (0 Conflicts)"
+      });
+      addNotification(`Zero-conflict timetable saved for ${className(classId)} (${savedCount} periods).`, "success");
+      logAudit("generate", "Timetable", `Generated and saved ${savedCount} zero-conflict periods for ${className(classId)}.`);
+      toast(`Zero-conflict timetable saved permanently for ${className(classId)} (${savedCount} periods).`, "success");
+    } catch (err) {
+      console.error("Save generated timetable failed:", err);
+      setButtonsDisabled(false);
+      setGeneratorStatus("Validation Failed", "danger", {
+        scheduled: 0,
+        teachersAssigned: uniqueTeachersCount,
+        roomsUtilized: uniqueRoomsCount,
+        unresolved: toSave.length,
+        validationText: "Failed"
+      });
+      toast(`Failed to save timetable: ${err.message}`, "error", 6000);
+    } finally {
+      showLoadingOverlay(false);
+    }
+  };
+
+  document.getElementById("gen-save-btn").addEventListener("click", () => saveGenerated(replaceExistingDefault));
+  const appendBtn = document.getElementById("gen-append-btn");
+  if (appendBtn) appendBtn.addEventListener("click", () => saveGenerated(false));
+
+  document.getElementById("gen-discard-btn").addEventListener("click", () => {
+    pendingGeneratedEntries = [];
+    box.classList.add("hidden");
+    setGeneratorStatus("Ready to Generate", "info", {
+      scheduled: 0,
+      teachersAssigned: 0,
+      roomsUtilized: 0,
+      unresolved: 0,
+      validationText: "Pending"
     });
-  }
+    toast("Generated timetable discarded.", "info");
+  });
 }
 
 /* ============================ CALENDAR PAGE ============================ */

@@ -1,4 +1,11 @@
 const pool = require("../db");
+const {
+    isLabSubject,
+    isLabRoom,
+    normalizeTimeStr,
+    extractScheduleConfig,
+    validateTimetableBatch
+} = require("../utils/timetableValidator");
 
 /**
  * Helper to resolve slot ID and metadata from id or slot_code
@@ -325,27 +332,92 @@ async function findConflicts(data, excludeId = null, client = null, activeRulesO
                 rule_key: "ROOM_CAPACITY",
                 is_mandatory: true,
                 severity: "error",
-                message: `Room capacity (${room_capacity}) is smaller than class strength (${student_count}).`
+                message: `Room capacity insufficient: Section strength is ${student_count}, but selected room capacity is ${room_capacity}.`
             });
         }
-    } else if (room_id && section_id) {
-        const capQuery = await db.query(
-            `SELECT r.capacity, sec.student_count
-             FROM rooms r, sections sec
-             WHERE r.id = $1 AND sec.id = $2`,
-            [room_id, section_id]
-        );
+    } else if (room_id && (section_id || class_id)) {
+        const capQuery = section_id
+            ? await db.query(
+                `SELECT r.capacity, r.room_number, r.room_type, sec.student_count AS sec_count, c.student_count AS cls_count
+                 FROM rooms r, sections sec
+                 JOIN classes c ON c.id = sec.class_id
+                 WHERE r.id = $1 AND sec.id = $2`,
+                [room_id, section_id]
+            )
+            : await db.query(
+                `SELECT r.capacity, r.room_number, r.room_type, 0 AS sec_count, c.student_count AS cls_count
+                 FROM rooms r, classes c
+                 WHERE r.id = $1 AND c.id = $2`,
+                [room_id, class_id]
+            );
         if (capQuery.rows.length) {
-            const { capacity, student_count: sCount } = capQuery.rows[0];
-            if (capacity && sCount && Number(capacity) < Number(sCount)) {
+            const row = capQuery.rows[0];
+            const effectiveStrength = Math.max(Number(row.sec_count) || 0, Number(row.cls_count) || 0);
+            if (row.capacity && effectiveStrength && Number(row.capacity) < effectiveStrength) {
                 conflicts.push({
                     type: "ROOM_CAPACITY",
                     rule_key: "ROOM_CAPACITY",
                     is_mandatory: true,
                     severity: "error",
-                    message: `Room capacity (${capacity}) is smaller than section strength (${sCount}).`
+                    message: `Room capacity insufficient: Section strength is ${effectiveStrength}, but selected room capacity is ${row.capacity}.`
                 });
             }
+        }
+    }
+
+    // 4b. Laboratory Subject -> Laboratory Room Requirement
+    if (subject_id && room_id) {
+        const labQuery = await db.query(
+            `SELECT s.id, s.code, s.name, s.subject_type, r.room_number, r.room_type
+             FROM subjects s, rooms r
+             WHERE s.id = $1 AND r.id = $2`,
+            [subject_id, room_id]
+        );
+        if (labQuery.rows.length) {
+            const lr = labQuery.rows[0];
+            if (isLabSubject(lr) && !isLabRoom(lr)) {
+                conflicts.push({
+                    type: "LAB_ROOM_REQUIRED",
+                    rule_key: "LAB_REQUIREMENT",
+                    is_mandatory: true,
+                    severity: "error",
+                    message: `Laboratory room required: Subject "${lr.name}" (${lr.code}) requires a Laboratory or Computer Lab room, but "${lr.room_number}" is ${lr.room_type}.`
+                });
+            }
+        }
+    }
+
+    // 4c. Working Hours, Non-Working Days & Breaks
+    const schedConfig = extractScheduleConfig(rulesMap);
+    if (effectiveDay && (schedConfig.holidaySet.has(effectiveDay) || !schedConfig.workingDays.includes(effectiveDay))) {
+        conflicts.push({
+            type: "NON_WORKING_DAY",
+            rule_key: "HOLIDAYS",
+            is_mandatory: true,
+            severity: "error",
+            message: `${effectiveDay} is a non-working day / holiday and cannot be scheduled.`
+        });
+    }
+    if (slotObj) {
+        const sStart = normalizeTimeStr(slotObj.start_time);
+        const sEnd = normalizeTimeStr(slotObj.end_time);
+        if ((schedConfig.workingStart && sStart < schedConfig.workingStart) || (schedConfig.workingEnd && sEnd > schedConfig.workingEnd)) {
+            conflicts.push({
+                type: "OUTSIDE_WORKING_HOURS",
+                rule_key: "WORKING_HOURS",
+                is_mandatory: true,
+                severity: "error",
+                message: `Time slot ${slotObj.label} is outside institutional working hours (${schedConfig.workingStart.slice(0, 5)}–${schedConfig.workingEnd.slice(0, 5)}).`
+            });
+        }
+        if (slotObj.slot_code && schedConfig.breakSlotCodes.has(String(slotObj.slot_code).toLowerCase())) {
+            conflicts.push({
+                type: "BREAK_SLOT",
+                rule_key: "BREAK_SLOTS",
+                is_mandatory: true,
+                severity: "error",
+                message: `Time slot ${slotObj.label} is reserved as an institutional break.`
+            });
         }
     }
 
@@ -1087,13 +1159,13 @@ async function createTimetable(req, res) {
             }
 
             const conflicts = await findConflicts(data, null, client);
-            const canForceOverride = Boolean(data.force_override) && req.user && req.user.role === "ADMIN";
 
-            if (conflicts.length && !canForceOverride) {
+            // Hard constraints must NEVER be saved in manual scheduling
+            if (conflicts.length) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                     success: false,
-                    message: conflicts[0].message || "Timetable conflict detected",
+                    message: conflicts[0].message || "Hard scheduling constraint violated",
                     conflicts,
                     warnings: conflicts.warnings || []
                 });
@@ -1232,13 +1304,13 @@ async function updateTimetable(req, res) {
             }
 
             const conflicts = await findConflicts(data, id, client);
-            const canForceOverride = Boolean(data.force_override) && req.user && req.user.role === "ADMIN";
 
-            if (conflicts.length && !canForceOverride) {
+            // Hard constraints must NEVER be saved in manual scheduling
+            if (conflicts.length) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                     success: false,
-                    message: conflicts[0].message || "Timetable conflict detected",
+                    message: conflicts[0].message || "Hard scheduling constraint violated",
                     conflicts,
                     warnings: conflicts.warnings || []
                 });
@@ -1356,30 +1428,25 @@ async function bulkCreateTimetable(req, res) {
             const defaultYearId = await resolveAcademicYearId(client, bodyAcademicYearId);
             const targetClassId = bodyClassId ? Number(bodyClassId) : null;
 
-            // Optionally replace existing timetable for the target class inside the same transaction
-            let removedCount = 0;
-            if (replaceExisting && targetClassId && Number.isInteger(targetClassId)) {
-                const delRes = await client.query(
-                    `DELETE FROM timetable WHERE class_id = $1 RETURNING id`,
-                    [targetClassId]
-                );
-                removedCount = delRes.rows.length;
-            }
-
-            // Build deduplication set from remaining non-cancelled entries
+            // Build deduplication set from remaining non-cancelled entries (excluding replaced class if applicable)
             const existingRes = await client.query(
-                `SELECT class_id, section_id, subject_id, teacher_id, room_id, time_slot_id, day_of_week
-                 FROM timetable
-                 WHERE status <> 'cancelled'`
+                replaceExisting && targetClassId && Number.isInteger(targetClassId)
+                    ? `SELECT class_id, section_id, subject_id, teacher_id, room_id, time_slot_id, day_of_week
+                       FROM timetable
+                       WHERE status <> 'cancelled' AND class_id <> $1`
+                    : `SELECT class_id, section_id, subject_id, teacher_id, room_id, time_slot_id, day_of_week
+                       FROM timetable
+                       WHERE status <> 'cancelled'`,
+                replaceExisting && targetClassId && Number.isInteger(targetClassId) ? [targetClassId] : []
             );
             const exactEntryKeys = new Set();
             existingRes.rows.forEach(r => {
                 exactEntryKeys.add(`${r.class_id}:${r.section_id}:${r.subject_id}:${r.teacher_id}:${r.room_id}:${r.time_slot_id}:${r.day_of_week}`);
             });
 
-            // Cache section lookups per class
+            // Cache section lookups per class & normalize batch first
             const resolvedSectionCache = new Map();
-            const insertedRows = [];
+            const preparedEntries = [];
             let skippedDuplicates = 0;
 
             for (let i = 0; i < entries.length; i++) {
@@ -1401,6 +1468,7 @@ async function bulkCreateTimetable(req, res) {
                     await client.query("ROLLBACK");
                     return res.status(400).json({
                         success: false,
+                        status: "Validation Failed",
                         message: `Invalid timetable entry at index ${i}: missing or invalid class, subject, teacher, room, day, or time slot.`
                     });
                 }
@@ -1414,6 +1482,7 @@ async function bulkCreateTimetable(req, res) {
                         await client.query("ROLLBACK");
                         return res.status(400).json({
                             success: false,
+                            status: "Validation Failed",
                             message: `No valid section found for class ID ${classId}.`
                         });
                     }
@@ -1431,6 +1500,49 @@ async function bulkCreateTimetable(req, res) {
                     ? await resolveAcademicYearId(client, raw.academic_year_id)
                     : defaultYearId;
 
+                preparedEntries.push({
+                    yearId,
+                    class_id: classId,
+                    section_id: sectionId,
+                    subject_id: subjectId,
+                    teacher_id: teacherId,
+                    room_id: roomId,
+                    time_slot_id: slot.id,
+                    day_of_week: dayOfWeek,
+                    timetable_date: raw.timetable_date || null,
+                    notes: raw.notes || null,
+                    entry_type: raw.entry_type || "regular"
+                });
+            }
+
+            // Post-generation hard-constraint verification before committing any DB mutation
+            if (preparedEntries.length > 0) {
+                const validation = await validateTimetableBatch(client, preparedEntries, {
+                    replaceClassId: replaceExisting && targetClassId ? targetClassId : null
+                });
+                if (!validation.passed) {
+                    await client.query("ROLLBACK");
+                    return res.status(409).json({
+                        success: false,
+                        status: "Validation Failed",
+                        message: validation.errors[0]?.message || "Timetable validation failed due to hard constraint violations.",
+                        errors: validation.errors
+                    });
+                }
+            }
+
+            // Optionally replace existing timetable for the target class inside the same transaction
+            let removedCount = 0;
+            if (replaceExisting && targetClassId && Number.isInteger(targetClassId)) {
+                const delRes = await client.query(
+                    `DELETE FROM timetable WHERE class_id = $1 RETURNING id`,
+                    [targetClassId]
+                );
+                removedCount = delRes.rows.length;
+            }
+
+            const insertedRows = [];
+            for (const entry of preparedEntries) {
                 const insRes = await client.query(
                     `INSERT INTO timetable
                     (
@@ -1451,17 +1563,17 @@ async function bulkCreateTimetable(req, res) {
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'scheduled',$10,$11,$12)
                     RETURNING *`,
                     [
-                        yearId,
-                        classId,
-                        sectionId,
-                        subjectId,
-                        teacherId,
-                        roomId,
-                        slot.id,
-                        dayOfWeek,
-                        raw.timetable_date || null,
-                        raw.notes || null,
-                        raw.entry_type || "regular",
+                        entry.yearId,
+                        entry.class_id,
+                        entry.section_id,
+                        entry.subject_id,
+                        entry.teacher_id,
+                        entry.room_id,
+                        entry.time_slot_id,
+                        entry.day_of_week,
+                        entry.timetable_date,
+                        entry.notes,
+                        entry.entry_type,
                         req.user?.id || null
                     ]
                 );
